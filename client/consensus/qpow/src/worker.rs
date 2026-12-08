@@ -67,10 +67,25 @@ pub struct BlockTemplate<Block: BlockT, Proof> {
 	pub proposal: Proposal<Block, Proof>,
 }
 
+struct Templates<Block: BlockT, Proof> {
+	active: Option<BlockTemplate<Block, Proof>>,
+	refresh: Option<BlockTemplate<Block, Proof>>,
+	defer_same_parent_refresh: bool,
+}
+
 /// Identifies a generation of the block template. Bumped whenever the template is
 /// replaced, cleared, or consumed, so holders can detect that a snapshot went stale.
 #[derive(Eq, PartialEq, Clone, Copy)]
 pub struct TemplateVersion(usize);
+
+/// A change relevant to a job waiting on external miners.
+#[derive(Debug, Eq, PartialEq)]
+pub enum TemplateUpdate {
+	/// The active template is gone or has been replaced.
+	Replaced,
+	/// A new proposal on the same parent is ready, and the active job can still seal its proposal.
+	SameParentRefresh,
+}
 
 /// Retains the latest version so changes cannot be lost before a waiter subscribes.
 #[derive(Clone)]
@@ -90,20 +105,25 @@ impl TemplateVersionSignal {
 
 	fn increment(&self) {
 		self.value.fetch_add(1, Ordering::SeqCst);
+		self.notify();
+	}
+
+	fn notify(&self) {
 		self.changed.send_replace(());
 	}
 
 	async fn changed_since(&self, version: TemplateVersion) {
+		let _ = self.wait_for(|| (self.current() != version).then_some(())).await;
+	}
+
+	async fn wait_for<T>(&self, event: impl Fn() -> Option<T>) -> Option<T> {
 		let mut receiver = self.changed.subscribe();
 		loop {
 			receiver.borrow_and_update();
-			if self.current() != version {
-				return;
+			if let Some(event) = event() {
+				return Some(event);
 			}
-			// The sender in self remains alive for the duration of this wait.
-			if receiver.changed().await.is_err() {
-				return;
-			}
+			receiver.changed().await.ok()?;
 		}
 	}
 }
@@ -129,7 +149,7 @@ pub struct MiningHandle<Block: BlockT, AC, L: sc_consensus::JustificationSyncLin
 	authoring_gate: AuthoringGate,
 	client: Arc<AC>,
 	justification_sync_link: Arc<L>,
-	template: Arc<Mutex<Option<BlockTemplate<Block, Proof>>>>,
+	templates: Arc<Mutex<Templates<Block, Proof>>>,
 	block_import: Arc<BoxBlockImport<Block>>,
 	// Rebuild-request channel shared with the template-building task, so mining can be
 	// resumed (post-sync, or after a failed import) without an external trigger.
@@ -160,7 +180,11 @@ where
 			authoring_gate: AuthoringGate::default(),
 			client,
 			justification_sync_link: Arc::new(justification_sync_link),
-			template: Arc::new(Mutex::new(None)),
+			templates: Arc::new(Mutex::new(Templates {
+				active: None,
+				refresh: None,
+				defer_same_parent_refresh: false,
+			})),
 			block_import: Arc::new(block_import),
 			pending_rebuild,
 			rebuild_notify,
@@ -177,7 +201,9 @@ where
 		if enabled {
 			self.request_rebuild();
 		} else {
-			self.template.lock().take();
+			let mut templates = self.templates.lock();
+			templates.active = None;
+			templates.refresh = None;
 			self.increment_version();
 		}
 	}
@@ -185,6 +211,11 @@ where
 	/// Whether proposal building, mining, and seal submission are enabled.
 	pub fn is_authoring_enabled(&self) -> bool {
 		self.authoring_gate.is_enabled()
+	}
+
+	/// Let the external mining loop resolve same-parent refreshes before installing them.
+	pub fn defer_same_parent_refreshes(&self) {
+		self.templates.lock().defer_same_parent_refresh = true;
 	}
 
 	/// Request a rebuild of the block template on top of the current best block.
@@ -200,18 +231,76 @@ where
 	}
 
 	pub(crate) fn on_new_template(&self, value: BlockTemplate<Block, Proof>) {
-		let mut template = self.template.lock();
-		if !self.is_authoring_enabled() {
+		let mut templates = self.templates.lock();
+		if !self.is_authoring_enabled() ||
+			(templates.defer_same_parent_refresh &&
+				self.client.info().best_hash != value.metadata.best_hash)
+		{
 			return;
 		}
-		*template = Some(value);
-		self.increment_version();
+		if templates.defer_same_parent_refresh &&
+			templates
+				.active
+				.as_ref()
+				.is_some_and(|t| t.metadata.best_hash == value.metadata.best_hash)
+		{
+			templates.refresh = Some(value);
+			self.version.notify();
+		} else {
+			templates.refresh = None;
+			templates.active = Some(value);
+			self.increment_version();
+		}
 	}
 
 	/// Wait until the template is replaced, cleared, or consumed.
 	/// Changes since the supplied version are observed even before this future is polled.
 	pub async fn wait_for_template_change(&self, version: TemplateVersion) {
 		self.version.changed_since(version).await;
+	}
+
+	/// Observe replacement before any pending refresh, even if both happened before polling.
+	pub async fn wait_for_template_update(&self, version: TemplateVersion) -> TemplateUpdate {
+		self.version
+			.wait_for(|| {
+				let templates = self.templates.lock();
+				if self.template_version() != version {
+					Some(TemplateUpdate::Replaced)
+				} else {
+					templates.refresh.as_ref().map(|_| TemplateUpdate::SameParentRefresh)
+				}
+			})
+			.await
+			.unwrap_or(TemplateUpdate::Replaced)
+	}
+
+	/// Give queued results for this job a chance to seal its proposal before publishing the
+	/// refresh. The caller supplies a snapshot of the queue, so later arrivals cannot delay the
+	/// switch.
+	pub async fn resolve_template_refresh<T>(
+		&self,
+		version: TemplateVersion,
+		queued: impl IntoIterator<Item = (T, Seal)>,
+	) -> Option<T> {
+		for (source, seal) in queued {
+			if self.template_version() != version {
+				return None;
+			}
+			if self.submit_for_job(version, seal).await {
+				return Some(source);
+			}
+		}
+
+		let mut templates = self.templates.lock();
+		if self.template_version() == version && self.is_authoring_enabled() {
+			if let Some(refresh) = templates.refresh.take() {
+				// A parent change during the queue check can make both proposals obsolete.
+				templates.active =
+					(refresh.metadata.best_hash == self.client.info().best_hash).then_some(refresh);
+				self.increment_version();
+			}
+		}
+		None
 	}
 
 	/// Get the version of the current block template.
@@ -228,7 +317,7 @@ where
 		if !self.is_authoring_enabled() {
 			return None;
 		}
-		self.template.lock().as_ref().map(|t| t.metadata.best_hash)
+		self.templates.lock().active.as_ref().map(|t| t.metadata.best_hash)
 	}
 
 	/// Get a copy of the current mining metadata, if available.
@@ -236,30 +325,51 @@ where
 		if !self.is_authoring_enabled() {
 			return None;
 		}
-		self.template.lock().as_ref().map(|t| t.metadata.clone())
+		let templates = self.templates.lock();
+		let metadata = &templates.active.as_ref()?.metadata;
+		if templates.defer_same_parent_refresh && metadata.best_hash != self.client.info().best_hash
+		{
+			return None;
+		}
+		Some(metadata.clone())
 	}
 
 	/// Submit a mined seal. The seal will be validated before consuming the template.
 	/// Returns true if the submission is successful.
 	pub async fn submit(&self, seal: Seal) -> bool {
+		self.submit_inner(seal, None).await
+	}
+
+	/// Submit a result only to the original external job's proposal on the current best parent.
+	pub async fn submit_for_job(&self, version: TemplateVersion, seal: Seal) -> bool {
+		self.submit_inner(seal, Some(version)).await
+	}
+
+	async fn submit_inner(&self, seal: Seal, version: Option<TemplateVersion>) -> bool {
 		// Atomically verify and take the template in a single lock acquisition.
 		// This prevents TOCTOU issues where a rebuild could land between verify and consume.
 		let template = {
-			let mut template_guard = self.template.lock();
+			let mut templates = self.templates.lock();
 
 			if !self.is_authoring_enabled() {
 				debug!(target: LOG_TARGET, "Ignoring mined seal while authoring is paused");
 				return false;
 			}
+			if version.is_some_and(|version| self.template_version() != version) {
+				return false;
+			}
 
 			// Extract metadata for verification while keeping the template in place
-			let (pre_hash, best_hash) = match template_guard.as_ref() {
+			let (pre_hash, best_hash) = match templates.active.as_ref() {
 				Some(t) => (t.metadata.pre_hash.0, t.metadata.best_hash),
 				None => {
 					warn!(target: LOG_TARGET, "Unable to import mined block: no block template exists");
 					return false;
 				},
 			};
+			if version.is_some() && best_hash != self.client.info().best_hash {
+				return false;
+			}
 
 			// Verify seal before consuming the template
 			let nonce: [u8; 64] = match seal.as_slice().try_into() {
@@ -272,10 +382,14 @@ where
 
 			match self.client.runtime_api().verify_nonce_local_mining(best_hash, pre_hash, nonce) {
 				Ok(true) => {
+					if version.is_some() && best_hash != self.client.info().best_hash {
+						return false;
+					}
 					// Seal is valid, take the template. This cannot be None because:
 					// - We hold the lock continuously since checking as_ref() above
-					// - No other code path modifies template_guard between check and take
-					let template = template_guard.take();
+					// - No other code path modifies the active template between check and take
+					let template = templates.active.take();
+					templates.refresh = None;
 					self.increment_version();
 					match template {
 						Some(t) => t,
@@ -346,7 +460,7 @@ where
 			authoring_gate: self.authoring_gate.clone(),
 			client: self.client.clone(),
 			justification_sync_link: self.justification_sync_link.clone(),
-			template: self.template.clone(),
+			templates: self.templates.clone(),
 			block_import: self.block_import.clone(),
 			pending_rebuild: self.pending_rebuild.clone(),
 			rebuild_notify: self.rebuild_notify.clone(),

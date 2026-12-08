@@ -192,6 +192,13 @@ impl MinerServer {
 		self.result_rx.lock().await.recv().await
 	}
 
+	/// Take the current backlog without waiting for another miner to submit a result.
+	pub async fn take_queued_results(&self) -> Vec<MiningResult> {
+		let mut receiver = self.result_rx.lock().await;
+		let queued = receiver.len();
+		(0..queued).map_while(|_| receiver.try_recv().ok()).collect()
+	}
+
 	/// Add a new miner connection.
 	async fn add_miner(&self, job_tx: mpsc::Sender<MiningRequest>) -> u64 {
 		let id = self.next_miner_id.fetch_add(1, Ordering::Relaxed);
@@ -1015,6 +1022,24 @@ mod tests {
 			auth_token: "token".to_string(),
 			unauth_slots: Arc::new(Semaphore::new(MAX_UNAUTHENTICATED_CONNECTIONS)),
 		}
+	}
+
+	#[tokio::test]
+	async fn taking_queued_results_uses_only_the_current_backlog() {
+		use futures::FutureExt;
+		let server = test_server();
+		assert!(server.take_queued_results().now_or_never().unwrap().is_empty());
+
+		server.result_tx.try_send(dummy_result("first")).unwrap();
+		server.result_tx.try_send(dummy_result("second")).unwrap();
+		let results = server.take_queued_results().now_or_never().unwrap();
+		assert_eq!(
+			results.iter().map(|result| result.job_id.as_str()).collect::<Vec<_>>(),
+			["first", "second"]
+		);
+
+		server.result_tx.try_send(dummy_result("later")).unwrap();
+		assert_eq!(server.recv_result().now_or_never().flatten().unwrap().job_id, "later");
 	}
 
 	fn dummy_job(job_id: &str) -> MiningRequest {

@@ -11,7 +11,7 @@ use futures::FutureExt;
 use futures::StreamExt;
 use quantus_runtime::{self, apis::RuntimeApi, opaque::Block};
 use sc_client_api::Backend;
-use sc_consensus_qpow::MiningHandle;
+use sc_consensus_qpow::{MiningHandle, TemplateUpdate};
 use sc_service::{error::Error as ServiceError, Configuration, DatabaseSource, TaskManager};
 use sc_telemetry::{Telemetry, TelemetryWorker};
 #[cfg(feature = "tx-logging")]
@@ -183,9 +183,15 @@ async fn handle_external_mining(
 		Some(m) => m,
 		None => return ExternalMiningOutcome::Interrupted,
 	};
+	let best_hash = metadata.best_hash;
+	let superseded = || {
+		cancellation_token.is_cancelled() ||
+			worker_handle.template_version() != job_version ||
+			client.info().best_hash != best_hash
+	};
 
 	// Get difficulty from runtime
-	let difficulty = match client.runtime_api().get_difficulty(metadata.best_hash) {
+	let difficulty = match client.runtime_api().get_difficulty(best_hash) {
 		Ok(d) => d,
 		Err(e) => {
 			log::warn!("⛏️ Failed to get difficulty: {:?}", e);
@@ -194,6 +200,9 @@ async fn handle_external_mining(
 	};
 
 	// Create and broadcast job
+	if superseded() {
+		return ExternalMiningOutcome::Interrupted;
+	}
 	*job_counter += 1;
 	let job_id = job_counter.to_string();
 	let mining_hash = hex::encode(metadata.pre_hash.as_bytes());
@@ -208,13 +217,6 @@ async fn handle_external_mining(
 
 	server.broadcast_job(job).await;
 
-	// Any rebuild, sync-clear, or consumed template bumps the template version,
-	// superseding this job. Note submit() re-verifies the seal against the
-	// current template under its own lock, so a stale seal can never be imported;
-	// these checks only avoid wasted verification and misleading logs.
-	let superseded =
-		|| cancellation_token.is_cancelled() || worker_handle.template_version() != job_version;
-	let best_hash = metadata.best_hash;
 	let original_pre_hash = metadata.pre_hash;
 	let log_if_rebuilt = || {
 		if let Some(current) = worker_handle.metadata() {
@@ -229,48 +231,55 @@ async fn handle_external_mining(
 		}
 	};
 
-	// Wait for results from miners, retrying on invalid seals
+	// A changed parent preempts old work. A same-parent refresh holds the old proposal
+	// until we have tried the results that were already queued for this job.
 	loop {
-		// Prefer invalidation over a simultaneously ready result from the old job.
-		let result = tokio::select! {
+		let miner_id = tokio::select! {
 			biased;
-			_ = cancellation_token.cancelled() => None,
-			_ = worker_handle.wait_for_template_change(job_version) => None,
-			result = wait_for_mining_result(server, &job_id, superseded) => result,
+			_ = cancellation_token.cancelled() => return ExternalMiningOutcome::Interrupted,
+			update = worker_handle.wait_for_template_update(job_version) => {
+				if update == TemplateUpdate::Replaced || superseded() {
+					return ExternalMiningOutcome::Interrupted;
+				}
+				let queued = server.take_queued_results().await;
+				let seals = queued.into_iter().take_while(|_| !superseded())
+					.filter_map(|result| {
+						parse_mining_result(&result, &job_id)
+							.map(|seal| (result.miner_id.unwrap_or(0), seal))
+					});
+				let Some(miner_id) = worker_handle.resolve_template_refresh(job_version, seals).await
+				else {
+					log_if_rebuilt();
+					return ExternalMiningOutcome::Interrupted;
+				};
+				miner_id
+			}
+			result = wait_for_mining_result(server, &job_id, superseded) => {
+				let Some((miner_id, seal)) = result else {
+					return ExternalMiningOutcome::Interrupted;
+				};
+				if !worker_handle.submit_for_job(job_version, seal).await {
+					if superseded() {
+						return ExternalMiningOutcome::Interrupted;
+					}
+					log::warn!(
+						"⛏️ Failed to submit seal from miner {}, continuing to wait (job {})",
+						miner_id,
+						job_id
+					);
+					continue;
+				}
+				miner_id
+			}
 		};
-		let (miner_id, seal) = match result {
-			Some(result) => result,
-			None => {
-				log_if_rebuilt();
-				return ExternalMiningOutcome::Interrupted;
-			},
-		};
-
-		// Submit the seal (submit verifies atomically before consuming the build)
-		if worker_handle.submit(seal).await {
-			let mining_time = mining_start_time.elapsed().as_secs();
-			log::info!(
-				"🥇 Successfully mined and submitted a new block via external miner {} (mining time: {}s)",
-				miner_id,
-				mining_time
-			);
-			*mining_start_time = std::time::Instant::now();
-			return ExternalMiningOutcome::Success;
-		}
-
-		// If the template moved while we were submitting, the failure is not the
-		// miner's fault — interrupt and rebroadcast instead of blaming the seal.
-		if superseded() {
-			log_if_rebuilt();
-			return ExternalMiningOutcome::Interrupted;
-		}
-
-		// Submit failed (seal invalid or import error)
-		log::warn!(
-			"⛏️ Failed to submit seal from miner {}, continuing to wait (job {})",
+		let mining_time = mining_start_time.elapsed().as_secs();
+		log::info!(
+			"🥇 Successfully mined and submitted a new block via external miner {} (mining time: {}s)",
 			miner_id,
-			job_id
+			mining_time
 		);
+		*mining_start_time = std::time::Instant::now();
+		return ExternalMiningOutcome::Success;
 	}
 }
 
@@ -635,6 +644,9 @@ fn spawn_authority_tasks(
 		tx_stream_for_worker,
 		Duration::from_secs(10),
 	);
+	if miner_config.is_some() {
+		worker_handle.defer_same_parent_refreshes();
+	}
 
 	task_manager
 		.spawn_essential_handle()
