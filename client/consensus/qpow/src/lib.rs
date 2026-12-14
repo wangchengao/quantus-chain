@@ -16,7 +16,9 @@ use std::{marker::PhantomData, sync::Arc, time::Duration};
 use qp_header::{check_digest_commitment_window, DIGEST_LOGS_SIZE};
 
 use crate::worker::UntilImportedOrTransaction;
-pub use crate::worker::{BlockTemplate, MiningHandle, MiningMetadata, RebuildTrigger};
+pub use crate::worker::{
+	BlockTemplate, ExternalJob, MiningHandle, MiningMetadata, RebuildTrigger, MAX_PARENT_TEMPLATES,
+};
 use futures::{Future, Stream, StreamExt};
 use log::*;
 use prometheus_endpoint::Registry;
@@ -629,7 +631,7 @@ where
 			let Some(target_hash) = pending_rebuild.lock().take() else {
 				continue;
 			};
-			if !worker.is_authoring_enabled() {
+			if !worker.is_authoring_enabled() || !worker.can_build_on(target_hash) {
 				continue;
 			}
 

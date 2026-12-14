@@ -27,7 +27,7 @@ use log::*;
 use parking_lot::Mutex;
 use primitive_types::{H256, U512};
 use sc_client_api::ImportNotifications;
-use sc_consensus::{BlockImportParams, BoxBlockImport, StateAction, StorageChanges};
+use sc_consensus::{BlockImportParams, BoxBlockImport, ImportResult, StateAction, StorageChanges};
 use sp_api::ProvideRuntimeApi;
 use sp_blockchain::HeaderBackend;
 use sp_consensus::{BlockOrigin, Proposal};
@@ -65,6 +65,118 @@ pub struct BlockTemplate<Block: BlockT, Proof> {
 	pub metadata: MiningMetadata<Block::Hash, U512>,
 	/// Mining proposal.
 	pub proposal: Proposal<Block, Proof>,
+}
+
+/// Bound the number of complete proposals, including their storage changes. At
+/// capacity we keep mining the last template, rather than invalidating issued
+/// jobs. A parent change always bypasses this limit. The worst case snapshot
+/// also fits a v2 miner frame (covered by the node's wire test).
+pub const MAX_PARENT_TEMPLATES: usize = 9;
+
+/// An atomic snapshot for a newly connected or already mining client.
+pub struct ExternalJob {
+	pub id: u32,
+	pub metadata: MiningMetadata<H256, U512>,
+	pub retained: Vec<(u32, H256)>,
+}
+
+struct Entry<T> {
+	id: Option<u32>,
+	metadata: MiningMetadata<H256, U512>,
+	proposal: T,
+}
+
+/// Only exposed work needs to survive another build. The tail is the
+/// current template and can be replaced freely until an id is issued.
+struct Templates<T> {
+	entries: Vec<Entry<T>>,
+	next_id: u32,
+	importing: Option<H256>,
+}
+
+impl<T> Templates<T> {
+	fn new() -> Self {
+		Self { entries: Vec::new(), next_id: 1, importing: None }
+	}
+
+	fn clear(&mut self) {
+		self.entries.clear();
+		self.importing = None;
+	}
+
+	fn best_hash(&self) -> Option<H256> {
+		self.entries.last().map(|e| e.metadata.best_hash)
+	}
+
+	fn can_build(&self, parent: H256) -> bool {
+		self.importing != Some(parent) &&
+			(self.best_hash() != Some(parent) || self.entries.len() < MAX_PARENT_TEMPLATES)
+	}
+
+	fn publish(&mut self, metadata: MiningMetadata<H256, U512>, proposal: T) -> bool {
+		let parent = metadata.best_hash;
+		if !self.can_build(parent) {
+			return false;
+		}
+		if self.best_hash() != Some(parent) {
+			self.clear();
+		}
+		if self.entries.iter().any(|e| e.metadata.pre_hash == metadata.pre_hash) {
+			return false;
+		}
+		if self.entries.last().is_some_and(|e| e.id.is_none()) {
+			self.entries.pop();
+		}
+		self.entries.push(Entry { id: None, metadata, proposal });
+		true
+	}
+
+	fn issue(&mut self, best: H256) -> Option<ExternalJob> {
+		if self.best_hash() != Some(best) || self.importing.is_some() {
+			return None;
+		}
+		let (current, older) = self.entries.split_last_mut()?;
+		let id = *current.id.get_or_insert_with(|| {
+			let id = self.next_id;
+			self.next_id = self.next_id.wrapping_add(1);
+			id
+		});
+		let retained = older.iter().filter_map(|e| Some((e.id?, e.metadata.pre_hash))).collect();
+		Some(ExternalJob { id, metadata: current.metadata.clone(), retained })
+	}
+
+	/// Select, verify and reserve the exact proposal under one lock. Never
+	/// try an external nonce on another template, even on the same parent.
+	fn take_verified(
+		&mut self,
+		job: Option<u32>,
+		best: H256,
+		verify: impl FnOnce(H256) -> bool,
+	) -> Option<T> {
+		if self.importing.is_some() || self.best_hash() != Some(best) {
+			return None;
+		}
+		let index = match job {
+			Some(id) => self.entries.iter().position(|e| e.id == Some(id))?,
+			None => self.entries.len().checked_sub(1)?,
+		};
+		if !verify(self.entries[index].metadata.pre_hash) {
+			return None;
+		}
+		self.importing = Some(best);
+		Some(self.entries.remove(index).proposal)
+	}
+
+	/// A new parent or a pause can invalidate this import while it is
+	/// awaiting the client. Never clear a replacement set on completion.
+	fn finish(&mut self, parent: H256, imported: bool) {
+		if self.importing == Some(parent) {
+			self.importing = None;
+			if imported {
+				self.entries.clear();
+			}
+		}
+	}
 }
 
 /// Identifies a generation of the block template. Bumped whenever the template is
@@ -129,7 +241,7 @@ pub struct MiningHandle<Block: BlockT, AC, L: sc_consensus::JustificationSyncLin
 	authoring_gate: AuthoringGate,
 	client: Arc<AC>,
 	justification_sync_link: Arc<L>,
-	template: Arc<Mutex<Option<BlockTemplate<Block, Proof>>>>,
+	templates: Arc<Mutex<Templates<Proposal<Block, Proof>>>>,
 	block_import: Arc<BoxBlockImport<Block>>,
 	// Rebuild-request channel shared with the template-building task, so mining can be
 	// resumed (post-sync, or after a failed import) without an external trigger.
@@ -160,7 +272,7 @@ where
 			authoring_gate: AuthoringGate::default(),
 			client,
 			justification_sync_link: Arc::new(justification_sync_link),
-			template: Arc::new(Mutex::new(None)),
+			templates: Arc::new(Mutex::new(Templates::new())),
 			block_import: Arc::new(block_import),
 			pending_rebuild,
 			rebuild_notify,
@@ -177,7 +289,7 @@ where
 		if enabled {
 			self.request_rebuild();
 		} else {
-			self.template.lock().take();
+			self.templates.lock().clear();
 			self.increment_version();
 		}
 	}
@@ -199,13 +311,28 @@ where
 		let _ = self.rebuild_notify.clone().try_send(());
 	}
 
+	pub(crate) fn can_build_on(&self, parent: H256) -> bool {
+		self.templates.lock().can_build(parent)
+	}
+
 	pub(crate) fn on_new_template(&self, value: BlockTemplate<Block, Proof>) {
-		let mut template = self.template.lock();
-		if !self.is_authoring_enabled() {
-			return;
+		let mut templates = self.templates.lock();
+		if self.is_authoring_enabled() &&
+			value.metadata.best_hash == self.client.info().best_hash &&
+			templates.publish(value.metadata, value.proposal)
+		{
+			self.increment_version();
 		}
-		*template = Some(value);
-		self.increment_version();
+	}
+
+	/// Assign a stable miner id and pin the current proposal until the
+	/// parent changes. Unpublished intermediate builds need no such pin.
+	pub fn external_job(&self) -> Option<ExternalJob> {
+		let mut templates = self.templates.lock();
+		if !self.is_authoring_enabled() {
+			return None;
+		}
+		templates.issue(self.client.info().best_hash)
 	}
 
 	/// Wait until the template is replaced, cleared, or consumed.
@@ -228,7 +355,7 @@ where
 		if !self.is_authoring_enabled() {
 			return None;
 		}
-		self.template.lock().as_ref().map(|t| t.metadata.best_hash)
+		self.templates.lock().best_hash()
 	}
 
 	/// Get a copy of the current mining metadata, if available.
@@ -236,101 +363,74 @@ where
 		if !self.is_authoring_enabled() {
 			return None;
 		}
-		self.template.lock().as_ref().map(|t| t.metadata.clone())
+		self.templates.lock().entries.last().map(|t| t.metadata.clone())
 	}
 
-	/// Submit a mined seal. The seal will be validated before consuming the template.
-	/// Returns true if the submission is successful.
+	/// Local miners submit against the current template.
 	pub async fn submit(&self, seal: Seal) -> bool {
-		// Atomically verify and take the template in a single lock acquisition.
-		// This prevents TOCTOU issues where a rebuild could land between verify and consume.
-		let template = {
-			let mut template_guard = self.template.lock();
+		self.submit_inner(None, seal).await
+	}
 
+	/// External miners can finish any job issued on the live parent.
+	pub async fn submit_job(&self, job_id: u32, seal: Seal) -> bool {
+		self.submit_inner(Some(job_id), seal).await
+	}
+
+	async fn submit_inner(&self, job: Option<u32>, seal: Seal) -> bool {
+		let Ok(nonce) = <[u8; 64]>::try_from(seal.as_slice()) else {
+			return false;
+		};
+		let (parent, proposal) = {
+			let mut templates = self.templates.lock();
 			if !self.is_authoring_enabled() {
-				debug!(target: LOG_TARGET, "Ignoring mined seal while authoring is paused");
 				return false;
 			}
-
-			// Extract metadata for verification while keeping the template in place
-			let (pre_hash, best_hash) = match template_guard.as_ref() {
-				Some(t) => (t.metadata.pre_hash.0, t.metadata.best_hash),
-				None => {
-					warn!(target: LOG_TARGET, "Unable to import mined block: no block template exists");
-					return false;
-				},
+			let best = self.client.info().best_hash;
+			let Some(proposal) = templates.take_verified(job, best, |pre_hash| {
+				match self.client.runtime_api().verify_nonce_local_mining(best, pre_hash.0, nonce) {
+					Ok(valid) =>
+						valid && self.is_authoring_enabled() && self.client.info().best_hash == best,
+					Err(err) => {
+						warn!(target: LOG_TARGET, "Runtime API error verifying seal: {:?}", err);
+						false
+					},
+				}
+			}) else {
+				return false;
 			};
-
-			// Verify seal before consuming the template
-			let nonce: [u8; 64] = match seal.as_slice().try_into() {
-				Ok(arr) => arr,
-				Err(_) => {
-					warn!(target: LOG_TARGET, "Seal does not have exactly 64 bytes, got {}", seal.len());
-					return false;
-				},
-			};
-
-			match self.client.runtime_api().verify_nonce_local_mining(best_hash, pre_hash, nonce) {
-				Ok(true) => {
-					// Seal is valid, take the template. This cannot be None because:
-					// - We hold the lock continuously since checking as_ref() above
-					// - No other code path modifies template_guard between check and take
-					let template = template_guard.take();
-					self.increment_version();
-					match template {
-						Some(t) => t,
-						None => {
-							// This branch is unreachable given the lock invariants, but we handle
-							// it explicitly rather than using unwrap() to satisfy safety
-							// guidelines.
-							warn!(target: LOG_TARGET, "Template disappeared while holding lock (should be unreachable)");
-							return false;
-						},
-					}
-				},
-				Ok(false) => {
-					warn!(
-						target: LOG_TARGET,
-						"Seal verification failed: pre_hash={:?}, best_hash={:?}",
-						pre_hash, best_hash
-					);
-					return false;
-				},
-				Err(e) => {
-					warn!(target: LOG_TARGET, "Runtime API error verifying seal: {:?}", e);
-					return false;
-				},
-			}
+			self.increment_version();
+			(best, proposal)
 		};
 
 		let seal = DigestItem::Seal(POW_ENGINE_ID, seal);
-		let (header, body) = template.proposal.block.deconstruct();
+		let (header, body) = proposal.block.deconstruct();
 
 		let mut import_block: BlockImportParams<Block> =
 			BlockImportParams::new(BlockOrigin::Own, header);
 		import_block.post_digests.push(seal);
 		import_block.body = Some(body);
 		import_block.state_action =
-			StateAction::ApplyChanges(StorageChanges::Changes(template.proposal.storage_changes));
+			StateAction::ApplyChanges(StorageChanges::Changes(proposal.storage_changes));
 
 		let block_number = *import_block.header.number();
 		let post_hash = import_block.post_header().hash();
 		let import_result = self.block_import.import_block(import_block).await;
 
-		match import_result {
-			Ok(res) => {
-				res.handle_justification(&post_hash, block_number, &self.justification_sync_link);
-
-				true
-			},
-			Err(err) => {
-				warn!(target: LOG_TARGET, "Unable to import mined block: {}", err,);
-				// The template was consumed above; request a fresh one so mining
-				// resumes without waiting for an external trigger.
-				self.request_rebuild();
-				false
-			},
+		let imported =
+			matches!(import_result, Ok(ImportResult::Imported(_) | ImportResult::AlreadyInChain));
+		{
+			let mut templates = self.templates.lock();
+			templates.finish(parent, imported);
+			self.increment_version();
 		}
+		if let Ok(res) = &import_result {
+			res.handle_justification(&post_hash, block_number, &self.justification_sync_link);
+		}
+		if !imported {
+			warn!(target: LOG_TARGET, "Unable to import mined block: {:?}", import_result);
+			self.request_rebuild();
+		}
+		imported
 	}
 }
 
@@ -346,7 +446,7 @@ where
 			authoring_gate: self.authoring_gate.clone(),
 			client: self.client.clone(),
 			justification_sync_link: self.justification_sync_link.clone(),
-			template: self.template.clone(),
+			templates: self.templates.clone(),
 			block_import: self.block_import.clone(),
 			pending_rebuild: self.pending_rebuild.clone(),
 			rebuild_notify: self.rebuild_notify.clone(),
@@ -460,6 +560,104 @@ impl<Block: BlockT, TxHash> Stream for UntilImportedOrTransaction<Block, TxHash>
 		}
 
 		Poll::Pending
+	}
+}
+
+#[cfg(test)]
+mod parent_jobs {
+	use super::*;
+
+	fn metadata(parent: u8, hash: u8) -> MiningMetadata<H256, U512> {
+		MiningMetadata {
+			best_hash: H256::repeat_byte(parent),
+			pre_hash: H256::repeat_byte(hash),
+			rewards_preimage: [0; 32],
+			difficulty: U512::one(),
+		}
+	}
+
+	fn issue(jobs: &mut Templates<u8>, parent: u8, hash: u8) -> ExternalJob {
+		assert!(jobs.publish(metadata(parent, hash), hash));
+		jobs.issue(H256::repeat_byte(parent)).unwrap()
+	}
+
+	#[test]
+	fn delayed_seal_uses_original_hash_and_proposal_across_refreshes() {
+		let mut jobs = Templates::new();
+		let best = H256::repeat_byte(1);
+		let a = issue(&mut jobs, 1, 11);
+		let b = issue(&mut jobs, 1, 12);
+		let c = issue(&mut jobs, 1, 13);
+		assert_eq!(c.retained, vec![(a.id, a.metadata.pre_hash), (b.id, b.metadata.pre_hash)]);
+		assert_eq!(jobs.issue(best).unwrap().id, c.id);
+		assert_eq!(jobs.take_verified(Some(999), best, |_| panic!()), None);
+		assert_eq!(jobs.take_verified(Some(a.id), best, |h| h == c.metadata.pre_hash), None);
+		assert_eq!(jobs.take_verified(Some(a.id), best, |h| h == a.metadata.pre_hash), Some(11));
+		assert!(!jobs.publish(metadata(1, 14), 14));
+		assert_eq!(jobs.take_verified(Some(b.id), best, |_| panic!()), None);
+		jobs.finish(best, true);
+		assert!(jobs.issue(best).is_none());
+		assert_eq!(jobs.take_verified(Some(c.id), best, |_| panic!()), None);
+	}
+
+	#[test]
+	fn failed_import_keeps_other_seals_and_retires_consumed_id() {
+		let mut jobs = Templates::new();
+		let best = H256::repeat_byte(1);
+		let a = issue(&mut jobs, 1, 11);
+		let b = issue(&mut jobs, 1, 12);
+		assert_eq!(jobs.take_verified(Some(b.id), best, |_| true), Some(12));
+		jobs.finish(best, false);
+		assert_eq!(jobs.issue(best).unwrap().id, a.id);
+		assert_eq!(jobs.take_verified(Some(b.id), best, |_| panic!()), None);
+		assert_eq!(jobs.take_verified(Some(a.id), best, |_| true), Some(11));
+	}
+
+	#[test]
+	fn a_different_best_hash_or_pause_invalidates_the_entire_set() {
+		let mut jobs = Templates::new();
+		let old = H256::repeat_byte(1);
+		let new = H256::repeat_byte(2);
+		let a = issue(&mut jobs, 1, 11);
+		issue(&mut jobs, 1, 12);
+		assert_eq!(jobs.take_verified(Some(a.id), new, |_| panic!()), None);
+		assert!(jobs.issue(new).is_none());
+		assert_eq!(jobs.take_verified(Some(a.id), old, |_| true), Some(11));
+		let b = issue(&mut jobs, 2, 13);
+		assert!(b.retained.is_empty());
+		jobs.finish(old, true);
+		assert_eq!(jobs.issue(new).unwrap().id, b.id);
+		jobs.clear();
+		let c = issue(&mut jobs, 2, 13);
+		assert_ne!(b.id, c.id);
+		assert_eq!(jobs.take_verified(Some(b.id), new, |_| panic!()), None);
+	}
+
+	#[test]
+	fn pressure_coalesces_builds_instead_of_evicting_issued_work() {
+		let mut jobs = Templates::new();
+		for hash in 1..=32 {
+			assert!(jobs.publish(metadata(1, hash), hash));
+		}
+		assert_eq!(jobs.entries.len(), 1);
+		let first = jobs.issue(H256::repeat_byte(1)).unwrap();
+		for hash in 1..MAX_PARENT_TEMPLATES {
+			issue(&mut jobs, 1, hash as u8);
+		}
+		assert!(!jobs.can_build(H256::repeat_byte(1)));
+		assert!(!jobs.publish(metadata(1, 99), 99));
+		let snapshot = jobs.issue(H256::repeat_byte(1)).unwrap();
+		assert_eq!(snapshot.retained.len(), MAX_PARENT_TEMPLATES - 1);
+		assert_eq!(snapshot.retained[0].0, first.id);
+		assert!(issue(&mut jobs, 2, 101).retained.is_empty());
+	}
+
+	#[test]
+	fn an_unpublished_refresh_cannot_steal_an_issued_seal() {
+		let mut jobs = Templates::new();
+		let a = issue(&mut jobs, 1, 11);
+		assert!(jobs.publish(metadata(1, 12), 12));
+		assert_eq!(jobs.take_verified(Some(a.id), H256::repeat_byte(1), |_| true), Some(11));
 	}
 }
 

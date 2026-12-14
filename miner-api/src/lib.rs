@@ -1,4 +1,4 @@
-use std::fmt;
+use std::{collections::BTreeMap, fmt};
 
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -109,6 +109,13 @@ pub struct MiningRequest {
 	pub mining_hash: String,
 	/// Difficulty (U512 as decimal string). Must be non-zero.
 	pub difficulty: String,
+	/// Full parent hash (hex). Absent on legacy, current-job-only nodes.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub parent_hash: Option<String>,
+	/// Complete snapshot of earlier jobs still eligible for block submission
+	/// on this parent. Keys are original decimal job IDs, values are pre-hashes.
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	pub retained: BTreeMap<u32, String>,
 }
 
 /// Response payload for job submission (`/mine`) and cancellation (`/cancel`).
