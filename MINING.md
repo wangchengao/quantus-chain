@@ -593,7 +593,7 @@ The protocol uses **three message types**:
 | Direction | Message | Description |
 |-----------|---------|-------------|
 | Miner → Node | `Ready { token }` | Sent immediately after connecting to establish the stream and authenticate |
-| Node → Miner | `NewJob` | Submit a mining job (implicitly cancels any previous job) |
+| Node → Miner | `NewJob` | Start new mining work and advertise any previous results still accepted |
 | Miner → Node | `JobResult` | Mining result (completed, failed, or cancelled) |
 
 ### Wire Format
@@ -632,9 +632,11 @@ closed before the peer is registered as a miner.
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `job_id` | String | Unique identifier (UUID recommended) |
+| `job_id` | String | Node-local decimal identifier. Echo it unchanged |
 | `mining_hash` | String | Header hash (64 hex chars, no 0x prefix) |
 | `difficulty` | String | Difficulty (U512 as decimal string) |
+| `parent_hash` | String, optional | Parent block hash, 32 bytes in hex without a prefix |
+| `retained` | Object, optional | Complete map of earlier job IDs to mining hashes still accepted for this parent. Missing means empty |
 
 Note: Nonce range is not specified - each miner independently selects a random starting point.
 
@@ -722,19 +724,25 @@ Miner (new)                                  Node
 
 ### Stale Result Handling
 
-If a result arrives for an old job, the node discards it:
+Start hashing the newest job immediately. A transaction refresh may change the
+header while a solution for an earlier header is in flight. For example, if
+jobs 1, 2 and 3 share a parent, job 3 may advertise both 1 and 2 in
+`retained`. Return a solution for job 1 with **job ID 1**. The node verifies
+the nonce against that exact header and imports its own body and state
+changes. A nonce for job 1 cannot be transferred to job 3.
 
-```
-Miner                                        Node
-  │                                            │
-  │◄─── NewJob { job_id: "abc", ... } ─────────│
-  │                                            │
-  │◄─── NewJob { job_id: "def", ... } ─────────│ (almost simultaneous)
-  │                                            │
-  │──── JobResult { job_id: "abc", ... } ─────►│ (stale, node ignores)
-  │                                            │
-  │──── JobResult { job_id: "def", ... } ─────►│ (current, node uses)
-```
+Each `NewJob` replaces the entire list, including the first message after a
+reconnect. Use the full mining hash to match work. IDs can be reused after
+restart. Legacy nodes omit both fields and only accept their current job.
+The extension does not change the v2 handshake or the 1024-byte frame limit.
+
+The node pins up to nine complete proposals per live parent, including the
+current one. At capacity it skips further transaction refreshes until a new
+parent or a free slot. Already issued work has no time limit. A different
+parent, even at the same height, or an authoring pause invalidates the set.
+An invalid nonce leaves all jobs available. A failed block import consumes
+only that proposal and requests a rebuild. A successful import retires its
+siblings. As before, the node does not acknowledge a result on this stream.
 
 ## Configuration
 

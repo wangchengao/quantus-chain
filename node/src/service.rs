@@ -11,7 +11,7 @@ use futures::FutureExt;
 use futures::StreamExt;
 use quantus_runtime::{self, apis::RuntimeApi, opaque::Block};
 use sc_client_api::Backend;
-use sc_consensus_qpow::MiningHandle;
+use sc_consensus_qpow::{ExternalJob, MiningHandle};
 use sc_service::{error::Error as ServiceError, Configuration, DatabaseSource, TaskManager};
 use sc_telemetry::{Telemetry, TelemetryWorker};
 #[cfg(feature = "tx-logging")]
@@ -60,13 +60,26 @@ fn freshness_gate_applies(allow_mining_without_peers: bool, tip_has_been_fresh: 
 // External Mining Helper Functions
 // ============================================================================
 
-/// Parse a mining result and extract the seal if valid.
-fn parse_mining_result(result: &MiningResult, expected_job_id: &str) -> Option<Vec<u8>> {
-	let miner_id = result.miner_id.unwrap_or(0);
+fn mining_request(job: ExternalJob) -> MiningRequest {
+	MiningRequest {
+		job_id: job.id.to_string(),
+		mining_hash: hex::encode(job.metadata.pre_hash.as_bytes()),
+		difficulty: job.metadata.difficulty.to_string(),
+		parent_hash: Some(hex::encode(job.metadata.best_hash.as_bytes())),
+		retained: job
+			.retained
+			.into_iter()
+			.map(|(id, hash)| (id, hex::encode(hash.as_bytes())))
+			.collect(),
+	}
+}
 
-	// Check job ID matches
-	if result.job_id != expected_job_id {
-		log::debug!(target: "miner", "Received stale result from miner {} for job {}, ignoring", miner_id, result.job_id);
+/// Decode the original id. The worker checks membership and verifies the
+/// nonce under the proposal lock, including for results queued across a refresh.
+fn parse_mining_result(result: &MiningResult) -> Option<(u32, Vec<u8>)> {
+	let miner_id = result.miner_id.unwrap_or(0);
+	let job_id = result.job_id.parse::<u32>().ok()?;
+	if job_id.to_string() != result.job_id {
 		return None;
 	}
 
@@ -87,7 +100,7 @@ fn parse_mining_result(result: &MiningResult, expected_job_id: &str) -> Option<V
 	// Extract and decode work
 	let work_hex = result.work.as_ref()?;
 	match hex::decode(work_hex) {
-		Ok(seal) if seal.len() == 64 => Some(seal),
+		Ok(seal) if seal.len() == 64 => Some((job_id, seal)),
 		Ok(seal) => {
 			log::error!(
 				"🚨🚨🚨 INVALID SEAL LENGTH FROM MINER {}! Expected 64 bytes, got {} bytes",
@@ -100,48 +113,6 @@ fn parse_mining_result(result: &MiningResult, expected_job_id: &str) -> Option<V
 			log::error!("🚨🚨🚨 FAILED TO DECODE SEAL HEX FROM MINER {}: {}", miner_id, e);
 			None
 		},
-	}
-}
-
-/// Wait for a mining result from the miner server.
-///
-/// Returns `Some((miner_id, seal))` if a valid 64-byte seal is received, `None` otherwise
-/// (interrupted, failed, invalid, or stale).
-///
-/// The `should_stop` closure should return `true` if we should stop waiting
-/// (e.g., new block arrived or shutdown requested).
-///
-/// This function will keep waiting even if all miners disconnect, since newly
-/// connecting miners automatically receive the current job and can submit results.
-async fn wait_for_mining_result<F>(
-	server: &Arc<MinerServer>,
-	job_id: &str,
-	should_stop: F,
-) -> Option<(u64, Vec<u8>)>
-where
-	F: Fn() -> bool,
-{
-	loop {
-		if should_stop() {
-			return None;
-		}
-
-		match server.recv_result().await {
-			Some(result) => {
-				let miner_id = result.miner_id.unwrap_or(0);
-				if let Some(seal) = parse_mining_result(&result, job_id) {
-					// The template can rebuild while we were blocked on recv. Re-check
-					// before returning a seal so we never submit work for a superseded
-					// pre_hash (stress tests hit this: job N completes after rebuild).
-					if should_stop() {
-						return None;
-					}
-					return Some((miner_id, seal));
-				}
-				// Keep waiting for other miners (stale, failed, or invalid parse)
-			},
-			None => return None,
-		}
 	}
 }
 
@@ -164,7 +135,6 @@ enum ExternalMiningOutcome {
 /// Only returns when a seal is successfully imported, or when interrupted.
 async fn handle_external_mining(
 	server: &Arc<MinerServer>,
-	client: &Arc<FullClient>,
 	worker_handle: &MiningHandle<
 		Block,
 		FullClient,
@@ -172,105 +142,47 @@ async fn handle_external_mining(
 		(),
 	>,
 	cancellation_token: &CancellationToken,
-	job_counter: &mut u64,
 	mining_start_time: &mut std::time::Instant,
 ) -> ExternalMiningOutcome {
-	// Read the template version BEFORE snapshotting metadata (same pattern as
-	// handle_local_mining) so a concurrent rebuild between the two reads is
-	// caught by the version comparisons below.
-	let job_version = worker_handle.template_version();
-	let metadata = match worker_handle.metadata() {
-		Some(m) => m,
-		None => return ExternalMiningOutcome::Interrupted,
+	// Take the version first so a refresh during broadcast wakes us.
+	let version = worker_handle.template_version();
+	let Some(snapshot) = worker_handle.external_job() else {
+		return ExternalMiningOutcome::Interrupted;
 	};
-
-	// Get difficulty from runtime
-	let difficulty = match client.runtime_api().get_difficulty(metadata.best_hash) {
-		Ok(d) => d,
-		Err(e) => {
-			log::warn!("⛏️ Failed to get difficulty: {:?}", e);
-			return ExternalMiningOutcome::Interrupted;
-		},
-	};
-
-	// Create and broadcast job
-	*job_counter += 1;
-	let job_id = job_counter.to_string();
-	let mining_hash = hex::encode(metadata.pre_hash.as_bytes());
+	let job = mining_request(snapshot);
 	log::info!(
-		"⛏️ Broadcasting job {}: pre_hash={}, difficulty={}",
-		job_id,
-		mining_hash,
-		difficulty
+		"⛏️ Broadcasting job {}: pre_hash={}, difficulty={}, retained={}",
+		job.job_id,
+		job.mining_hash,
+		job.difficulty,
+		job.retained.len(),
 	);
-	let job =
-		MiningRequest { job_id: job_id.clone(), mining_hash, difficulty: difficulty.to_string() };
-
 	server.broadcast_job(job).await;
 
-	// Any rebuild, sync-clear, or consumed template bumps the template version,
-	// superseding this job. Note submit() re-verifies the seal against the
-	// current template under its own lock, so a stale seal can never be imported;
-	// these checks only avoid wasted verification and misleading logs.
-	let superseded =
-		|| cancellation_token.is_cancelled() || worker_handle.template_version() != job_version;
-	let best_hash = metadata.best_hash;
-	let original_pre_hash = metadata.pre_hash;
-	let log_if_rebuilt = || {
-		if let Some(current) = worker_handle.metadata() {
-			if current.best_hash == best_hash && current.pre_hash != original_pre_hash {
-				log::info!(
-					"⛏️ Block template rebuilt while mining job {}. Old pre_hash: {}, New pre_hash: {}. Rebroadcasting...",
-					job_id,
-					hex::encode(original_pre_hash.as_bytes()),
-					hex::encode(current.pre_hash.as_bytes())
-				);
-			}
-		}
-	};
-
-	// Wait for results from miners, retrying on invalid seals
 	loop {
-		// Prefer invalidation over a simultaneously ready result from the old job.
+		// recv_result is cancellation safe. Once dequeued, hand the result
+		// to the worker even if a same-parent refresh just changed version.
 		let result = tokio::select! {
 			biased;
-			_ = cancellation_token.cancelled() => None,
-			_ = worker_handle.wait_for_template_change(job_version) => None,
-			result = wait_for_mining_result(server, &job_id, superseded) => result,
+			_ = cancellation_token.cancelled() => return ExternalMiningOutcome::Interrupted,
+			_ = worker_handle.wait_for_template_change(version) => return ExternalMiningOutcome::Interrupted,
+			result = server.recv_result() => result,
 		};
-		let (miner_id, seal) = match result {
-			Some(result) => result,
-			None => {
-				log_if_rebuilt();
-				return ExternalMiningOutcome::Interrupted;
-			},
+		let Some(result) = result else {
+			return ExternalMiningOutcome::Interrupted;
 		};
-
-		// Submit the seal (submit verifies atomically before consuming the build)
-		if worker_handle.submit(seal).await {
-			let mining_time = mining_start_time.elapsed().as_secs();
+		let Some((id, seal)) = parse_mining_result(&result) else {
+			continue;
+		};
+		if worker_handle.submit_job(id, seal).await {
 			log::info!(
-				"🥇 Successfully mined and submitted a new block via external miner {} (mining time: {}s)",
-				miner_id,
-				mining_time
+				"🥇 Successfully mined and submitted a new block via external miner {} (job {}, mining time: {}s)",
+				result.miner_id.unwrap_or(0), id, mining_start_time.elapsed().as_secs(),
 			);
 			*mining_start_time = std::time::Instant::now();
 			return ExternalMiningOutcome::Success;
 		}
-
-		// If the template moved while we were submitting, the failure is not the
-		// miner's fault — interrupt and rebroadcast instead of blaming the seal.
-		if superseded() {
-			log_if_rebuilt();
-			return ExternalMiningOutcome::Interrupted;
-		}
-
-		// Submit failed (seal invalid or import error)
-		log::warn!(
-			"⛏️ Failed to submit seal from miner {}, continuing to wait (job {})",
-			miner_id,
-			job_id
-		);
+		log::debug!(target: "miner", "Invalid or superseded result for job {}", id);
 	}
 }
 
@@ -395,7 +307,6 @@ async fn mining_loop(
 	log::info!("⛏️ QPoW Mining task spawned");
 
 	let mut mining_start_time = std::time::Instant::now();
-	let mut job_counter: u64 = 0;
 
 	// Track when we first detected offline status for grace period
 	let mut offline_since: Option<std::time::Instant> = None;
@@ -520,7 +431,7 @@ async fn mining_loop(
 		// waiting for an external block/tx trigger.
 		// Snapshot before reading metadata so a concurrent rebuild cannot be missed.
 		let version = worker_handle.template_version();
-		if worker_handle.metadata().is_none() {
+		if worker_handle.best_hash() != Some(client.info().best_hash) {
 			log::debug!(target: "pow", "No mining metadata available, requesting rebuild");
 			worker_handle.request_rebuild();
 			tokio::select! {
@@ -536,10 +447,8 @@ async fn mining_loop(
 			// External mining path
 			handle_external_mining(
 				server,
-				&client,
 				&worker_handle,
 				&cancellation_token,
-				&mut job_counter,
 				&mut mining_start_time,
 			)
 			.await;
@@ -1010,6 +919,55 @@ pub fn new_full<
 #[cfg(test)]
 mod tests {
 	use super::{freshness_gate_applies, tip_is_stale, DEFAULT_MAX_TIP_AGE_SECS};
+
+	#[test]
+	fn a_full_parent_snapshot_fits_a_v2_miner_frame() {
+		use quantus_miner_api::{MinerMessage, MAX_MESSAGE_SIZE};
+		use sc_consensus_qpow::{ExternalJob, MiningMetadata, MAX_PARENT_TEMPLATES};
+		use sp_core::{H256, U512};
+		let job = super::mining_request(ExternalJob {
+			id: u32::MAX,
+			metadata: MiningMetadata {
+				best_hash: H256::repeat_byte(1),
+				pre_hash: H256::repeat_byte(2),
+				rewards_preimage: [0; 32],
+				difficulty: U512::MAX,
+			},
+			retained: (1..MAX_PARENT_TEMPLATES)
+				.map(|i| (u32::MAX - i as u32, H256::repeat_byte(2 + i as u8)))
+				.collect(),
+		});
+		let bytes = serde_json::to_vec(&MinerMessage::NewJob(job)).unwrap();
+		assert!(bytes.len() <= MAX_MESSAGE_SIZE as usize, "{}", bytes.len());
+		let MinerMessage::NewJob(decoded) = serde_json::from_slice(&bytes).unwrap() else {
+			panic!()
+		};
+		assert_eq!(decoded.retained.len(), MAX_PARENT_TEMPLATES - 1);
+		assert_eq!(decoded.parent_hash, Some("01".repeat(32)));
+		assert_eq!(decoded.retained[&(u32::MAX - 1)], "03".repeat(32));
+	}
+
+	#[test]
+	fn result_id_is_preserved_for_worker_lookup() {
+		use quantus_miner_api::{ApiResponseStatus, MiningResult};
+		let mut result = MiningResult {
+			status: ApiResponseStatus::Completed,
+			job_id: "17".into(),
+			nonce: None,
+			work: Some("af".repeat(64)),
+			hash_count: 0,
+			elapsed_time: 0.0,
+			miner_id: None,
+		};
+		assert_eq!(super::parse_mining_result(&result), Some((17, vec![0xaf; 64])));
+		for bad in ["017", "+17", "4294967296", ""] {
+			result.job_id = bad.into();
+			assert!(super::parse_mining_result(&result).is_none());
+		}
+		result.job_id = "17".into();
+		result.work = Some("00".repeat(63));
+		assert!(super::parse_mining_result(&result).is_none());
+	}
 
 	const NOW_MS: u64 = 1_755_000_000_000;
 	const MAX_TIP_AGE_MS: u64 = DEFAULT_MAX_TIP_AGE_SECS * 1000;
