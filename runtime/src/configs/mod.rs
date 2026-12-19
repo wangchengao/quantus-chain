@@ -34,6 +34,7 @@ use crate::{
 	},
 	pallet_custom_origins, MILLI_UNIT,
 };
+use alloc::vec::Vec;
 use frame_support::{
 	derive_impl, parameter_types,
 	traits::{
@@ -148,17 +149,28 @@ impl frame_system::Config for Runtime {
 impl pallet_custom_origins::Config for Runtime {}
 
 parameter_types! {
-	/// Per-block weight budget for multi-block migration steps. Blocks that run a step
-	/// carry only inherents, so most of the block is available.
-	pub MbmServiceWeight: Weight = Perbill::from_percent(80) * RuntimeBlockWeights::get().max_block;
+	/// Weight a multi-block migration step gets even in a block that is otherwise full, so a
+	/// migration always progresses. Next to the scheduler's 80% it leaves 10% of the block to
+	/// the other hooks and the inherents.
+	pub MbmReservedWeight: Weight = Perbill::from_percent(10) * RuntimeBlockWeights::get().max_block;
+	/// Weight budget for a multi-block migration step: what the hooks and inherents that ran
+	/// before it left of the block, at most 80% of it and at least [`MbmReservedWeight`].
+	pub MbmServiceWeight: Weight = RuntimeBlockWeights::get()
+		.max_block
+		.saturating_sub(System::block_weight().total())
+		.min(Perbill::from_percent(80) * RuntimeBlockWeights::get().max_block)
+		.max(MbmReservedWeight::get());
 }
 
 impl pallet_migrations::Config for Runtime {
 	type RuntimeEvent = RuntimeEvent;
 	/// Multi-block migrations to run on upgrade. Append in release PRs; remove once the
 	/// `Cursor` is `None` again on-chain (`Historic` keeps completed ones from re-running).
+	///
+	/// `pallet-reversible-transfers` v0 -> v1: record when the transfers already pending become
+	/// executable.
 	#[cfg(not(feature = "runtime-benchmarks"))]
-	type Migrations = ();
+	type Migrations = pallet_reversible_transfers::migrations::v1::RecordExecutableFrom<Runtime>;
 	// Benchmarks need mocked migrations to guarantee that they succeed.
 	#[cfg(feature = "runtime-benchmarks")]
 	type Migrations = pallet_migrations::mock_helpers::MockedMigrations;
@@ -389,6 +401,7 @@ impl pallet_scheduler::Config for Runtime {
 	type TimeProvider = Timestamp;
 	type Moment = u64;
 	type TimestampBucketSize = TimestampBucketSize;
+	type Postponed = pallet_reversible_transfers::ExecutionTooEarly<Runtime>;
 }
 
 // ============================================================================
@@ -559,7 +572,10 @@ impl pallet_utility::Config for Runtime {
 parameter_types! {
 	pub const ReversibleTransfersPalletIdValue: PalletId = PalletId(*b"rtpallet");
 	pub const DefaultDelay: BlockNumberOrTimestamp<BlockNumber, Moment> = BlockNumberOrTimestamp::BlockNumber(DAYS);
-	pub const MinDelayPeriodBlocks: BlockNumber = 2;
+	/// Wide enough that the block a guardian loses to a runtime upgrade, which leaves no room
+	/// for a `cancel`, is a small part of the delay.
+	pub const MinDelayPeriodBlocks: BlockNumber = 100;
+	pub const MinDelayPeriodMoment: Moment = MinDelayPeriodBlocks::get() as Moment * TARGET_BLOCK_TIME_MS;
 	pub const MaxPendingPerAccount: u32 = 16;
 	/// Maximum leaf calls in a high-security `batch_all`. Deliberately its own
 	/// constant rather than reusing `MaxPendingPerAccount`: a future bump of
@@ -577,9 +593,9 @@ parameter_types! {
 /// before any fee is withdrawn, capping the length fee.
 ///
 /// The largest legitimate one is a flat `batch_all` of [`MaxHighSecurityBatchLen`]
-/// `schedule_transfer`s (~7.2 KiB Dilithium sig+pubkey + ~0.8 KiB call ≈ 8.1 KiB).
-/// 10 KiB leaves headroom; revisit if that ceiling grows.
-pub const MAX_HIGH_SECURITY_EXTRINSIC_LEN: u32 = 10 * 1024;
+/// `schedule_transfer`s signed with SLH-DSA-SHA2-256s (~29.9 KiB sig+pubkey + ~0.8 KiB
+/// call ≈ 30.8 KiB). 32 KiB leaves headroom; revisit if that ceiling grows.
+pub const MAX_HIGH_SECURITY_EXTRINSIC_LEN: u32 = 32 * 1024;
 
 /// Max zero-tip inclusion fee of a high-security signer's extrinsic; costlier
 /// ones are rejected before any fee is withdrawn.
@@ -608,7 +624,7 @@ impl pallet_reversible_transfers::Config for Runtime {
 	type BlockNumberProvider = System;
 	type DefaultDelay = DefaultDelay;
 	type MinDelayPeriodBlocks = MinDelayPeriodBlocks;
-	type MinDelayPeriodMoment = TargetBlockTime;
+	type MinDelayPeriodMoment = MinDelayPeriodMoment;
 	type PalletId = ReversibleTransfersPalletIdValue;
 	type Preimages = Preimage;
 	type WeightInfo = pallet_reversible_transfers::weights::SubstrateWeight<Runtime>;
@@ -782,6 +798,177 @@ impl HighSecurityConfig {
 				pallet_reversible_transfers::Call::recover_funds { .. },
 			) => true,
 			_ => false,
+		}
+	}
+
+	/// The leaf calls of `call` in dispatch order: the children of a `batch_all`,
+	/// or the call itself. Only meaningful for a call that passed `is_whitelisted`,
+	/// so a nested `batch_all` is never descended into.
+	fn leaves(call: &RuntimeCall) -> &[RuntimeCall] {
+		match call {
+			RuntimeCall::Utility(pallet_utility::Call::batch_all { calls }) => calls.as_slice(),
+			leaf => core::slice::from_ref(leaf),
+		}
+	}
+
+	fn schedules_transfers(call: &RuntimeCall) -> bool {
+		Self::leaves(call).iter().any(|leaf| {
+			matches!(
+				leaf,
+				RuntimeCall::ReversibleTransfers(
+					pallet_reversible_transfers::Call::schedule_transfer { .. }
+				)
+			)
+		})
+	}
+
+	/// Whether every `schedule_transfer` in `call` finds a `LOWEST_PRIORITY` slot in
+	/// one of the scheduler agendas of `window`, the agendas the pallet tries in order
+	/// for a transfer `who` schedules now. The leaves are replayed in dispatch order
+	/// against each agenda's task count exactly as `push_to_agenda` will see it: a
+	/// `schedule_transfer` adds one to the first agenda still below the
+	/// `LOWEST_PRIORITY` capacity and is refused when there is none, and a `cancel` or
+	/// `recover_funds` that `who` is entitled to dispatch subtracts each pending
+	/// transfer it removes from the agenda of `window` that transfer sits in. A
+	/// guardian's atomic `batch_all([cancel, schedule_transfer])` with every agenda at
+	/// capacity is therefore admitted, while `[schedule_transfer, cancel]` is not: in
+	/// that order the schedule finds them all full. A pending transfer is credited
+	/// once however often the batch names it. Always true for a call that schedules
+	/// nothing, which is then not walked at all.
+	///
+	/// The walk works on occupancy rather than on free slots because occupancy may
+	/// exceed the `LOWEST_PRIORITY` capacity: higher-priority tasks may sit in the
+	/// reserve above it, and every one of them must be cancelled away before a
+	/// freed low-priority slot is really free. A saturated free-slot count would
+	/// forget them and admit a batch the scheduler then rejects.
+	///
+	/// A credit is a prediction of what the dispatch will remove; a credit that does
+	/// not materialise (a hold release fails inside `recover_funds`) only means the
+	/// signer's own extrinsic is included and meets the full agendas at dispatch.
+	pub fn agenda_fits(
+		who: &AccountId,
+		call: &RuntimeCall,
+		window: &[pallet_scheduler::BlockNumberOrTimestampOf<Runtime>],
+	) -> bool {
+		if !Self::schedules_transfers(call) {
+			return true;
+		}
+		let capacity = pallet_scheduler::Pallet::<Runtime>::agenda_capacity(
+			frame_support::traits::schedule::LOWEST_PRIORITY,
+		);
+		let mut occupancy: Vec<_> = window
+			.iter()
+			.map(|agenda| (*agenda, pallet_scheduler::Pallet::<Runtime>::occupied_slots(*agenda)))
+			.collect();
+		let mut credited: Vec<Hash> = Vec::new();
+		for leaf in Self::leaves(call) {
+			match leaf {
+				RuntimeCall::ReversibleTransfers(
+					pallet_reversible_transfers::Call::schedule_transfer { .. },
+				) => match occupancy.iter_mut().find(|(_, occupied)| *occupied < capacity) {
+					Some((_, occupied)) => *occupied = occupied.saturating_add(1),
+					None => return false,
+				},
+				RuntimeCall::ReversibleTransfers(pallet_reversible_transfers::Call::cancel {
+					tx_id,
+				}) => Self::credit_cancel(who, tx_id, &mut occupancy, &mut credited),
+				RuntimeCall::ReversibleTransfers(
+					pallet_reversible_transfers::Call::recover_funds { account },
+				) => Self::credit_recovery(who, account, &mut occupancy, &mut credited),
+				_ => {},
+			}
+		}
+		true
+	}
+
+	/// Database reads [`Self::agenda_fits`] performs for `call` on top of resolving
+	/// and reading the target agenda: one per agenda a transfer may slide to
+	/// (`MAX_SCHEDULE_RETRIES`), two per `cancel` (`PendingTransfers`,
+	/// `Scheduler::Lookup`), two plus `MaxPendingPerAccount` per `recover_funds`
+	/// (`HighSecurityAccounts`, `PendingTransfersBySender`, one `Lookup` per pending
+	/// transfer), and none when `call` schedules nothing.
+	pub fn agenda_fits_reads(call: &RuntimeCall) -> u64 {
+		if !Self::schedules_transfers(call) {
+			return 0;
+		}
+		Self::leaves(call)
+			.iter()
+			.map(|leaf| match leaf {
+				RuntimeCall::ReversibleTransfers(pallet_reversible_transfers::Call::cancel {
+					..
+				}) => 2,
+				RuntimeCall::ReversibleTransfers(
+					pallet_reversible_transfers::Call::recover_funds { .. },
+				) => 2 + u64::from(MaxPendingPerAccount::get()),
+				_ => 0,
+			})
+			.sum::<u64>()
+			.saturating_add(pallet_reversible_transfers::MAX_SCHEDULE_RETRIES.into())
+	}
+
+	/// Credits the slot `who`'s `cancel(tx_id)` gives back: one when the pending
+	/// transfer exists and `who` holds the authority `cancel_transfer` checks (the
+	/// stored guardian of a high-security schedule, the sender of a one-time one).
+	/// Two reads.
+	fn credit_cancel(
+		who: &AccountId,
+		tx_id: &Hash,
+		occupancy: &mut [(pallet_scheduler::BlockNumberOrTimestampOf<Runtime>, u32)],
+		credited: &mut Vec<Hash>,
+	) {
+		let Some(pending) = pallet_reversible_transfers::PendingTransfers::<Runtime>::get(tx_id)
+		else {
+			return;
+		};
+		let entitled = if pending.guardian != pending.from {
+			*who == pending.guardian
+		} else {
+			*who == pending.from
+		};
+		if entitled {
+			Self::credit_slot(tx_id, occupancy, credited);
+		}
+	}
+
+	/// Credits the slots `who`'s `recover_funds(account)` gives back: one per pending
+	/// transfer of `account`, when `who` is `account`'s guardian. Two reads plus one
+	/// per pending transfer.
+	fn credit_recovery(
+		who: &AccountId,
+		account: &AccountId,
+		occupancy: &mut [(pallet_scheduler::BlockNumberOrTimestampOf<Runtime>, u32)],
+		credited: &mut Vec<Hash>,
+	) {
+		if pallet_reversible_transfers::Pallet::<Runtime>::get_guardian(account).as_ref() !=
+			Some(who)
+		{
+			return;
+		}
+		for tx_id in pallet_reversible_transfers::PendingTransfersBySender::<Runtime>::get(account)
+		{
+			Self::credit_slot(&tx_id, occupancy, credited);
+		}
+	}
+
+	/// Takes one task off the agenda in `occupancy` that the task of pending transfer
+	/// `tx_id` sits in, unless it sits in none of them or has been credited already.
+	/// One `Lookup` read.
+	fn credit_slot(
+		tx_id: &Hash,
+		occupancy: &mut [(pallet_scheduler::BlockNumberOrTimestampOf<Runtime>, u32)],
+		credited: &mut Vec<Hash>,
+	) {
+		if credited.contains(tx_id) {
+			return;
+		}
+		let Ok(task) = pallet_reversible_transfers::Pallet::<Runtime>::make_schedule_id(tx_id)
+		else {
+			return;
+		};
+		let agenda = pallet_scheduler::Pallet::<Runtime>::agenda_of(&task);
+		if let Some((_, occupied)) = occupancy.iter_mut().find(|(slot, _)| Some(*slot) == agenda) {
+			*occupied = occupied.saturating_sub(1);
+			credited.push(*tx_id);
 		}
 	}
 }

@@ -30,6 +30,7 @@ pub mod error;
 
 mod builder;
 mod metrics;
+pub mod rpc_pool;
 mod task_manager;
 
 use crate::config::Multiaddr;
@@ -89,7 +90,6 @@ use crate::config::RpcConfiguration;
 use prometheus_endpoint::Registry;
 pub use sc_consensus::ImportQueue;
 pub use sc_executor::NativeExecutionDispatch;
-pub use sc_network_sync::WarpSyncConfig;
 #[doc(hidden)]
 pub use sc_network_transactions::config::{TransactionImport, TransactionImportFuture};
 pub use sc_rpc::{RandomIntegerSubscriptionId, RandomStringSubscriptionId};
@@ -101,7 +101,6 @@ pub use std::{ops::Deref, result::Result, sync::Arc};
 pub use task_manager::{
 	SpawnEssentialTaskHandle, SpawnTaskHandle, Task, TaskManager, TaskRegistry, DEFAULT_GROUP_NAME,
 };
-use tokio::runtime::Handle;
 
 const DEFAULT_PROTOCOL_ID: &str = "sup";
 
@@ -380,11 +379,10 @@ pub async fn build_system_rpc_future<
 	debug!("`NetworkWorker` has terminated, shutting down the system RPC future.");
 }
 
-/// Starts RPC servers.
+/// Starts RPC servers on [`RpcConfiguration::tokio_handle`].
 pub fn start_rpc_servers<R>(
 	rpc_configuration: &RpcConfiguration,
 	registry: Option<&Registry>,
-	tokio_handle: &Handle,
 	gen_rpc_module: R,
 	rpc_id_provider: Option<Box<dyn sc_rpc_server::SubscriptionIdProvider>>,
 ) -> Result<Server, error::Error>
@@ -444,7 +442,7 @@ where
 		rpc_api,
 		metrics,
 		id_provider: rpc_id_provider,
-		tokio_handle: tokio_handle.clone(),
+		tokio_handle: rpc_configuration.tokio_handle.clone(),
 		request_logger_limit: rpc_configuration.request_logger_limit,
 	};
 
@@ -453,7 +451,9 @@ where
 	// `block_in_place` is a hack to allow callers to call `block_on` prior to
 	// calling `start_rpc_servers`.
 	match tokio::task::block_in_place(|| {
-		tokio_handle.block_on(sc_rpc_server::start_server(server_config))
+		rpc_configuration
+			.tokio_handle
+			.block_on(sc_rpc_server::start_server(server_config))
 	}) {
 		Ok(server) => Ok(server),
 		Err(e) => Err(Error::Application(e)),
@@ -491,6 +491,28 @@ where
 			(hash, ex)
 		})
 		.collect()
+}
+
+/// Import result, and with it the peer-reputation change, for a gossiped transaction the pool
+/// rejected.
+fn rejected_import<E: IntoPoolError>(error: E) -> TransactionImport {
+	use sc_transaction_pool_api::error::Error as PoolError;
+	use sp_runtime::transaction_validity::InvalidTransaction;
+
+	match error.into_pool_error() {
+		Ok(PoolError::AlreadyImported(_)) => TransactionImport::KnownGood,
+		// An unsigned wormhole exit failed the ZK verify at admission. That cost this node a
+		// full verification, and no honest peer relays a proof it could not verify.
+		Ok(PoolError::InvalidTransaction(InvalidTransaction::Custom(
+			qp_wormhole::EXIT_PROOF_VERIFICATION_FAILED,
+		))) => TransactionImport::UnverifiableProof,
+		Ok(_) => TransactionImport::Bad,
+		Err(_) => {
+			// it is not bad at least, just some internal node logic error, so peer is
+			// innocent.
+			TransactionImport::KnownGood
+		},
+	}
 }
 
 impl<B, H, C, Pool, E> sc_network_transactions::config::TransactionPool<H, B>
@@ -543,16 +565,7 @@ where
 					trace!(target: sc_transaction_pool::LOG_TARGET, "import transaction: {elapsed:?}");
 					TransactionImport::NewGood
 				},
-				Err(e) => match e.into_pool_error() {
-					Ok(sc_transaction_pool_api::error::Error::AlreadyImported(_)) =>
-						TransactionImport::KnownGood,
-					Ok(_) => TransactionImport::Bad,
-					Err(_) => {
-						// it is not bad at least, just some internal node logic error, so peer is
-						// innocent.
-						TransactionImport::KnownGood
-					},
-				},
+				Err(e) => rejected_import(e),
 			}
 		})
 	}
@@ -566,6 +579,131 @@ where
 			// Only propagable transactions should be resolved for network service.
 			|tx| tx.is_propagable().then(|| tx.data().clone()),
 		)
+	}
+}
+
+#[cfg(test)]
+mod rpc_runtime_tests {
+	use super::*;
+	use crate::config::{RpcBatchRequestConfig, RpcEndpoint};
+	use std::io::{Read, Write};
+
+	const RPC_THREAD: &str = "rpc-runtime";
+
+	fn thread_name() -> String {
+		std::thread::current().name().unwrap_or_default().to_owned()
+	}
+
+	fn rpc_configuration(tokio_handle: tokio::runtime::Handle) -> RpcConfiguration {
+		RpcConfiguration {
+			tokio_handle,
+			addr: Some(vec![RpcEndpoint {
+				listen_addr: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)),
+				batch_config: RpcBatchRequestConfig::Unlimited,
+				max_connections: 1,
+				max_payload_in_mb: 1,
+				max_payload_out_mb: 1,
+				max_subscriptions_per_connection: 1,
+				max_buffer_capacity_per_connection: 1,
+				rate_limit: None,
+				rate_limit_trust_proxy_headers: false,
+				rate_limit_whitelisted_ips: vec![],
+				cors: None,
+				rpc_methods: sc_rpc_server::RpcMethods::Auto,
+				is_optional: false,
+				retry_random_port: false,
+			}]),
+			// The endpoint above carries its own limits, so the ones below are unused.
+			max_connections: 0,
+			cors: None,
+			methods: RpcMethods::Auto,
+			max_request_size: 0,
+			max_response_size: 0,
+			id_provider: None,
+			max_subs_per_conn: 0,
+			port: 0,
+			message_buffer_capacity: 0,
+			batch_config: RpcBatchRequestConfig::Unlimited,
+			rate_limit: None,
+			rate_limit_whitelisted_ips: vec![],
+			rate_limit_trust_proxy_headers: false,
+			request_logger_limit: 1024,
+		}
+	}
+
+	/// Calls `method` over HTTP and returns the whole response.
+	fn call(server: SocketAddr, method: &str) -> String {
+		let request = format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{method}"}}"#);
+		let mut connection = std::net::TcpStream::connect(server).unwrap();
+		write!(
+			connection,
+			"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\
+			 Content-Length: {}\r\nConnection: close\r\n\r\n{request}",
+			request.len()
+		)
+		.unwrap();
+		let mut response = String::new();
+		connection.read_to_string(&mut response).unwrap();
+		response
+	}
+
+	#[test]
+	fn rpc_methods_run_on_the_rpc_runtime() {
+		let rpc_runtime = tokio::runtime::Builder::new_multi_thread()
+			.thread_name(RPC_THREAD)
+			.enable_all()
+			.build()
+			.unwrap();
+		let gen_rpc_module = || {
+			let mut module = RpcModule::new(());
+			module
+				.register_async_method("async_thread", |_, _, _| async { thread_name() })
+				.unwrap();
+			module
+				.register_blocking_method("blocking_thread", |_, _, _| thread_name())
+				.unwrap();
+			Ok(module)
+		};
+		let server = start_rpc_servers(
+			&rpc_configuration(rpc_runtime.handle().clone()),
+			None,
+			gen_rpc_module,
+			None,
+		)
+		.unwrap();
+
+		for method in ["async_thread", "blocking_thread"] {
+			let response = call(server.listen_addrs()[0], method);
+			assert!(response.contains(&format!(r#""result":"{RPC_THREAD}""#)), "{response}");
+		}
+	}
+}
+
+#[cfg(test)]
+mod rejected_import_tests {
+	use super::*;
+	use sc_transaction_pool_api::error::Error as PoolError;
+	use sp_runtime::transaction_validity::InvalidTransaction;
+
+	#[test]
+	fn only_a_failed_exit_proof_verify_is_an_unverifiable_proof() {
+		let failed_verify = PoolError::InvalidTransaction(InvalidTransaction::Custom(
+			qp_wormhole::EXIT_PROOF_VERIFICATION_FAILED,
+		));
+		assert!(matches!(rejected_import(failed_verify), TransactionImport::UnverifiableProof));
+
+		// Rejections an honest peer can cause keep the ordinary penalty.
+		for ordinary in [
+			PoolError::InvalidTransaction(InvalidTransaction::Call),
+			PoolError::InvalidTransaction(InvalidTransaction::BadProof),
+			PoolError::InvalidTransaction(InvalidTransaction::Custom(1)),
+			PoolError::TemporarilyBanned,
+		] {
+			assert!(matches!(rejected_import(ordinary), TransactionImport::Bad));
+		}
+
+		let known = PoolError::AlreadyImported(Box::new(sp_core::H256::zero()));
+		assert!(matches!(rejected_import(known), TransactionImport::KnownGood));
 	}
 }
 
@@ -590,6 +728,7 @@ mod tests {
 			Default::default(),
 			true.into(),
 			None,
+			spawner.clone(),
 			spawner,
 			client.clone(),
 		));

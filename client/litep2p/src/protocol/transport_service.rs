@@ -556,6 +556,14 @@ impl TransportService {
 	/// Call fails if there is no connection open to `peer` or the channel towards
 	/// the connection is clogged.
 	pub fn open_substream(&mut self, peer: PeerId) -> Result<SubstreamId, SubstreamError> {
+		self.open_substream_with_request(peer, None)
+	}
+
+	pub(crate) fn open_substream_with_request(
+		&mut self,
+		peer: PeerId,
+		early_request: Option<bytes::Bytes>,
+	) -> Result<SubstreamId, SubstreamError> {
 		// always prefer the primary connection
 		let connection = &mut self
 			.connections
@@ -594,6 +602,7 @@ impl TransportService {
 				substream_id,
 				permit,
 				self.substream_keep_alive,
+				early_request,
 			)
 			.map(|_| substream_id)
 	}

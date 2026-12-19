@@ -127,6 +127,9 @@ pub enum CryptoScheme {
 	Dilithium87,
 	/// Use dilithium ML-DSA-65.
 	Dilithium65,
+	/// Use SLH-DSA-SHA2-256s (FIPS 205).
+	#[value(name = "slh-dsa-256s", alias = "slh-dsa-sha2-256s")]
+	SlhDsa256s,
 }
 
 /// The type of the output format.
@@ -288,8 +291,6 @@ pub enum SyncMode {
 	Fast,
 	/// Download blocks without executing them. Download latest state without proofs.
 	FastUnsafe,
-	/// Prove finality and download the latest state.
-	Warp,
 }
 
 impl Into<sc_network::config::SyncMode> for SyncMode {
@@ -304,7 +305,6 @@ impl Into<sc_network::config::SyncMode> for SyncMode {
 				skip_proofs: true,
 				storage_chain_mode: false,
 			},
-			SyncMode::Warp => sc_network::config::SyncMode::Warp,
 		}
 	}
 }

@@ -20,6 +20,8 @@
 //! runtime (not available in this vendored crate).
 
 use crate::{
+	api::is_rpc_submission,
+	common::validation_budget,
 	graph::{self, ExtrinsicFor, ExtrinsicHash, RawExtrinsicFor},
 	ValidateTransactionPriority,
 };
@@ -34,14 +36,15 @@ use sp_runtime::{
 	testing::MockCallU64,
 	traits::{BlakeTwo256, Block as BlockT, Hash as _, Header as _},
 	transaction_validity::{
-		InvalidTransaction, TransactionSource, TransactionValidity, ValidTransaction,
+		InvalidTransaction, TransactionSource, TransactionValidity, UnknownTransaction,
+		ValidTransaction,
 	},
 };
 use std::{
-	collections::{HashMap, HashSet},
+	collections::HashMap,
 	sync::atomic::{AtomicUsize, Ordering},
-	time::Duration,
 };
+use tokio::sync::watch;
 
 /// Extrinsic type used with [`MockChainApi`].
 pub(crate) type Extrinsic = sp_runtime::testing::TestXt<MockCallU64, ()>;
@@ -65,34 +68,58 @@ pub(crate) fn signed_xt(value: u64, signer: u64) -> Extrinsic {
 	Extrinsic::new_signed(MockCallU64(value), signer, (), ())
 }
 
-/// Minimal `ChainApi` mock: treats every block id as existing and validates transactions
-/// based on their call value only.
+/// Minimal `ChainApi` mock: treats every block hash as existing, the registered blocks as the
+/// best chain, and validates transactions based on their call value. A transaction is `Stale`
+/// at a block that includes one with its call value, which provides the same tag, and at the
+/// descendants of that block.
 #[derive(Default)]
 pub(crate) struct MockChainApi {
 	/// Number of performed `validate_transaction` calls.
 	validation_count: AtomicUsize,
-	/// Optional artificial delay applied inside `validate_transaction`.
-	validation_delay: Option<Duration>,
-	/// Transactions that fail validation as `Stale`.
-	invalidated: Mutex<HashSet<H256>>,
+	/// Number of performed `validate_transaction` calls that took a turn of a validation budget.
+	budgeted_validation_count: AtomicUsize,
+	/// Number of performed `validate_transaction` calls that an RPC submission made.
+	rpc_validation_count: AtomicUsize,
+	/// Number of performed `validate_transaction` calls that pool maintenance made.
+	maintained_validation_count: AtomicUsize,
 	/// Known blocks: hash to parent hash and body.
 	blocks: Mutex<HashMap<H256, (H256, Vec<Extrinsic>)>>,
+	/// Block at which `validate_transaction` calls wait instead of returning.
+	held_validations: watch::Sender<Option<H256>>,
+	/// Block at which `validate_transaction` calls cannot tell whether a transaction is valid.
+	unknown_validity_block: Mutex<Option<H256>>,
 }
 
 impl MockChainApi {
-	/// Creates a mock that sleeps for `delay` on every `validate_transaction` call.
-	pub(crate) fn with_validation_delay(delay: Duration) -> Self {
-		Self { validation_delay: Some(delay), ..Default::default() }
-	}
-
 	/// Returns the number of performed `validate_transaction` calls.
 	pub(crate) fn validation_count(&self) -> usize {
 		self.validation_count.load(Ordering::Relaxed)
 	}
 
-	/// Makes every later validation of the transaction fail as `Stale`.
-	pub(crate) fn invalidate(&self, hash: H256) {
-		self.invalidated.lock().insert(hash);
+	/// Returns the number of `validate_transaction` calls that took a turn of a validation budget.
+	pub(crate) fn budgeted_validation_count(&self) -> usize {
+		self.budgeted_validation_count.load(Ordering::Relaxed)
+	}
+
+	/// Returns the number of `validate_transaction` calls that an RPC submission made.
+	pub(crate) fn rpc_validation_count(&self) -> usize {
+		self.rpc_validation_count.load(Ordering::Relaxed)
+	}
+
+	/// Returns the number of `validate_transaction` calls that pool maintenance made.
+	pub(crate) fn maintained_validation_count(&self) -> usize {
+		self.maintained_validation_count.load(Ordering::Relaxed)
+	}
+
+	/// Makes `validate_transaction` calls at `block` wait until this is called with another
+	/// block or `None`.
+	pub(crate) fn hold_validations_at(&self, block: Option<H256>) {
+		self.held_validations.send_replace(block);
+	}
+
+	/// Makes `validate_transaction` calls at `block` report the validity as unknown.
+	pub(crate) fn make_validity_unknown_at(&self, block: H256) {
+		*self.unknown_validity_block.lock() = Some(block);
 	}
 
 	/// Registers a block so `block_body` and `block_header` know it.
@@ -100,11 +127,11 @@ impl MockChainApi {
 		self.blocks.lock().insert(block, (parent, body));
 	}
 
-	/// Registers the fork `G - R1[txs[0]] - R2[txs[1]] - R3[txs[2]] - R4[txs[3]]` and the empty
-	/// competing fork `G - E1 - E2 - E3 - E4`. Returns the retracted transactions in execution
-	/// order together with the tips `R4` and `E4`.
-	pub(crate) fn interleaved_reorg(&self) -> ([Extrinsic; 4], H256, H256) {
-		let txs = [xt(1), xt(2), xt(3), xt(4)];
+	/// Registers the fork `G - R1[txs[0]] - .. - Rn[txs[n - 1]]` of `retracted` blocks and the
+	/// empty competing fork `G - E1 - .. - Em` of `enacted` blocks. Returns the retracted
+	/// transactions in execution order together with the tips `Rn` and `Em`.
+	pub(crate) fn reorg(&self, retracted: u64, enacted: u64) -> (Vec<Extrinsic>, H256, H256) {
+		let txs: Vec<_> = (1..=retracted).map(xt).collect();
 		let add_fork = |numbers: std::ops::RangeInclusive<u64>, bodies: Vec<Vec<Extrinsic>>| {
 			numbers.map(H256::from_low_u64_be).zip(bodies).fold(
 				H256::from_low_u64_be(0),
@@ -114,8 +141,8 @@ impl MockChainApi {
 				},
 			)
 		};
-		let old_tip = add_fork(1..=4, txs.iter().map(|tx| vec![tx.clone()]).collect());
-		let new_tip = add_fork(11..=14, vec![vec![]; 4]);
+		let old_tip = add_fork(1..=retracted, txs.iter().map(|tx| vec![tx.clone()]).collect());
+		let new_tip = add_fork(retracted + 1..=retracted + enacted, vec![vec![]; enacted as usize]);
 		(txs, old_tip, new_tip)
 	}
 }
@@ -127,20 +154,32 @@ impl graph::ChainApi for MockChainApi {
 
 	async fn validate_transaction(
 		&self,
-		_at: <Self::Block as BlockT>::Hash,
+		at: <Self::Block as BlockT>::Hash,
 		_source: TransactionSource,
 		uxt: ExtrinsicFor<Self>,
-		_priority: ValidateTransactionPriority,
+		priority: ValidateTransactionPriority,
 	) -> Result<TransactionValidity, Self::Error> {
-		if let Some(delay) = self.validation_delay {
-			tokio::time::sleep(delay).await;
-		}
+		let is_maintained = priority == ValidateTransactionPriority::Maintained;
+		self.maintained_validation_count
+			.fetch_add(is_maintained.into(), Ordering::Relaxed);
+		let mut turn = validation_budget::ValidationBudget::turn().await;
+		self.budgeted_validation_count.fetch_add(turn.iter().count(), Ordering::Relaxed);
+		self.rpc_validation_count
+			.fetch_add(is_rpc_submission().into(), Ordering::Relaxed);
 		self.validation_count.fetch_add(1, Ordering::Relaxed);
-		if self.invalidated.lock().contains(&self.hash_and_length(&uxt).0) {
-			return Ok(Err(InvalidTransaction::Stale.into()))
-		}
+		let _ = self.held_validations.subscribe().wait_for(|held| *held != Some(at)).await;
 		let value = uxt.function.0;
-		Ok(if value >= INVALID_CALL_THRESHOLD {
+		let tag_is_included = {
+			let blocks = self.blocks.lock();
+			std::iter::successors(blocks.get(&at), |(parent, _)| blocks.get(parent))
+				.flat_map(|(_, body)| body)
+				.any(|included| included.function == uxt.function)
+		};
+		let validity = if *self.unknown_validity_block.lock() == Some(at) {
+			Err(UnknownTransaction::CannotLookup.into())
+		} else if tag_is_included {
+			Err(InvalidTransaction::Stale.into())
+		} else if value >= INVALID_CALL_THRESHOLD {
 			Err(InvalidTransaction::Custom(0).into())
 		} else {
 			Ok(ValidTransaction {
@@ -150,7 +189,11 @@ impl graph::ChainApi for MockChainApi {
 				longevity: 64,
 				propagate: true,
 			})
-		})
+		};
+		if let (Some(turn), Ok(_)) = (&mut turn, &validity) {
+			turn.verified();
+		}
+		Ok(validity)
 	}
 
 	fn validate_transaction_blocking(
@@ -177,7 +220,8 @@ impl graph::ChainApi for MockChainApi {
 		at: &BlockId<Self::Block>,
 	) -> Result<Option<<Self::Block as BlockT>::Hash>, Self::Error> {
 		Ok(match at {
-			BlockId::Number(num) => Some(H256::from_low_u64_be(*num)),
+			BlockId::Number(num) => Some(H256::from_low_u64_be(*num))
+				.filter(|hash| *num == 0 || self.blocks.lock().contains_key(hash)),
 			BlockId::Hash(hash) => Some(*hash),
 		})
 	}

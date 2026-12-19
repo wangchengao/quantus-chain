@@ -22,7 +22,7 @@
 //! TCP transport.
 
 use crate::{
-	error::{DialError, Error},
+	error::{DialError, Error, NegotiationError},
 	transport::{
 		common::listener::{DialAddresses, GetSocketAddr, SocketListener, TcpAddress},
 		manager::TransportHandle,
@@ -37,8 +37,8 @@ use crate::{
 };
 
 use futures::{
-	future::BoxFuture,
-	stream::{AbortHandle, Stream, StreamExt},
+	future::{AbortHandle, Abortable, BoxFuture},
+	stream::{Stream, StreamExt},
 	TryFutureExt,
 };
 use hickory_resolver::TokioResolver;
@@ -58,6 +58,7 @@ use std::{
 pub(crate) use substream::Substream;
 
 mod connection;
+mod early_request;
 mod substream;
 
 pub mod config;
@@ -105,6 +106,9 @@ pub(crate) struct TcpTransport {
 	/// Pending inbound connections.
 	pending_inbound_connections: HashMap<ConnectionId, PendingInboundConnection>,
 
+	/// Abort handles for inbound connections still negotiating in `Self::pending_connections`.
+	inbound_negotiations: HashMap<ConnectionId, AbortHandle>,
+
 	/// Pending opening connections.
 	pending_connections:
 		FuturesStream<BoxFuture<'static, Result<NegotiatedConnection, (ConnectionId, DialError)>>>,
@@ -141,7 +145,7 @@ impl TcpTransport {
 		let max_write_buffer_size = self.config.noise_write_buffer_size;
 		let connection_open_timeout = self.config.connection_open_timeout;
 		let substream_open_timeout = self.config.substream_open_timeout;
-		let keypair = self.context.keypair.clone();
+		let authentic_keypair = self.context.authentic_keypair.clone();
 
 		tracing::trace!(
 			target: LOG_TARGET,
@@ -150,19 +154,25 @@ impl TcpTransport {
 			"accept connection",
 		);
 
+		let (abort_handle, abort_registration) = AbortHandle::new_pair();
+		self.inbound_negotiations.insert(connection_id, abort_handle);
 		self.pending_connections.push(Box::pin(async move {
-			TcpConnection::accept_connection(
-				connection,
-				connection_id,
-				keypair,
-				address,
-				yamux_config,
-				max_read_ahead_factor,
-				max_write_buffer_size,
-				connection_open_timeout,
-				substream_open_timeout,
+			Abortable::new(
+				TcpConnection::accept_connection(
+					connection,
+					connection_id,
+					authentic_keypair,
+					address,
+					yamux_config,
+					max_read_ahead_factor,
+					max_write_buffer_size,
+					connection_open_timeout,
+					substream_open_timeout,
+				),
+				abort_registration,
 			)
 			.await
+			.unwrap_or(Err(NegotiationError::IoError(std::io::ErrorKind::ConnectionAborted)))
 			.map_err(|error| (connection_id, error.into()))
 		}));
 	}
@@ -296,6 +306,7 @@ impl TransportBuilder for TcpTransport {
 				pending_open: HashMap::new(),
 				pending_dials: HashMap::new(),
 				pending_inbound_connections: HashMap::new(),
+				inbound_negotiations: HashMap::new(),
 				pending_connections: FuturesStream::new(),
 				pending_raw_connections: FuturesStream::new(),
 				cancel_futures: HashMap::new(),
@@ -317,7 +328,7 @@ impl Transport for TcpTransport {
 		let connection_open_timeout = self.config.connection_open_timeout;
 		let substream_open_timeout = self.config.substream_open_timeout;
 		let dial_addresses = self.dial_addresses.clone();
-		let keypair = self.context.keypair.clone();
+		let authentic_keypair = self.context.authentic_keypair.clone();
 		let nodelay = self.config.nodelay;
 		let resolver = self.resolver.clone();
 
@@ -335,7 +346,7 @@ impl Transport for TcpTransport {
 
 			TcpConnection::open_connection(
 				connection_id,
-				keypair,
+				authentic_keypair,
 				stream,
 				socket_address,
 				peer,
@@ -450,14 +461,14 @@ impl Transport for TcpTransport {
 		let substream_open_timeout = self.config.substream_open_timeout;
 		let max_parallel_dials = self.config.max_parallel_dials;
 		let dial_addresses = self.dial_addresses.clone();
-		let keypair = self.context.keypair.clone();
+		let authentic_keypair = self.context.authentic_keypair.clone();
 		let nodelay = self.config.nodelay;
 		let resolver = self.resolver.clone();
 
 		let futures = futures::stream::iter(addresses.into_iter().map(move |address| {
 			let yamux_config = yamux_config.clone();
 			let dial_addresses = dial_addresses.clone();
-			let keypair = keypair.clone();
+			let authentic_keypair = authentic_keypair.clone();
 			let resolver = resolver.clone();
 
 			async move {
@@ -477,7 +488,7 @@ impl Transport for TcpTransport {
 
 				TcpConnection::open_connection(
 					connection_id,
-					keypair,
+					authentic_keypair,
 					stream,
 					socket_address,
 					peer,
@@ -570,6 +581,12 @@ impl Transport for TcpTransport {
 		// Cancel the future if it exists.
 		// State clean-up happens inside the `poll_next`.
 		if let Some(handle) = self.cancel_futures.get(&connection_id) {
+			handle.abort();
+		}
+	}
+
+	fn abort_pending_inbound(&mut self, connection_id: ConnectionId) {
+		if let Some(handle) = self.inbound_negotiations.get(&connection_id) {
 			handle.abort();
 		}
 	}
@@ -681,6 +698,7 @@ impl Stream for TcpTransport {
 					let peer = connection.peer();
 					let endpoint = connection.endpoint();
 					self.pending_dials.remove(&connection.connection_id());
+					self.inbound_negotiations.remove(&connection.connection_id());
 					self.pending_open.insert(connection.connection_id(), connection);
 
 					return Poll::Ready(Some(TransportEvent::ConnectionEstablished {
@@ -689,6 +707,7 @@ impl Stream for TcpTransport {
 					}));
 				},
 				Err((connection_id, error)) => {
+					self.inbound_negotiations.remove(&connection_id);
 					if let Some(address) = self.pending_dials.remove(&connection_id) {
 						return Poll::Ready(Some(TransportEvent::DialFailure {
 							connection_id,
@@ -719,7 +738,7 @@ mod tests {
 	use super::*;
 	use crate::{
 		codec::ProtocolCodec,
-		crypto::dilithium::Keypair,
+		crypto::{dilithium::Keypair, noise::AuthenticKeypair},
 		executor::DefaultExecutor,
 		protocol::SubstreamKeepAlive,
 		transport::manager::{ProtocolContext, SupportedTransport, TransportManagerBuilder},
@@ -738,7 +757,7 @@ mod tests {
 			executor: Arc::new(DefaultExecutor {}),
 			next_substream_id: Default::default(),
 			next_connection_id: Default::default(),
-			keypair,
+			authentic_keypair: Arc::new(AuthenticKeypair::new(&keypair).unwrap()),
 			tx: event_tx,
 			bandwidth_sink: BandwidthSink::new(),
 			protocols: HashMap::from_iter([(
@@ -780,7 +799,7 @@ mod tests {
 			executor: Arc::new(DefaultExecutor {}),
 			next_substream_id: Default::default(),
 			next_connection_id: Default::default(),
-			keypair: keypair1.clone(),
+			authentic_keypair: Arc::new(AuthenticKeypair::new(&keypair1).unwrap()),
 			tx: event_tx1,
 			bandwidth_sink: bandwidth_sink.clone(),
 
@@ -812,7 +831,7 @@ mod tests {
 			executor: Arc::new(DefaultExecutor {}),
 			next_substream_id: Default::default(),
 			next_connection_id: Default::default(),
-			keypair: keypair2.clone(),
+			authentic_keypair: Arc::new(AuthenticKeypair::new(&keypair2).unwrap()),
 			tx: event_tx2,
 			bandwidth_sink: bandwidth_sink.clone(),
 
@@ -870,7 +889,7 @@ mod tests {
 			executor: Arc::new(DefaultExecutor {}),
 			next_substream_id: Default::default(),
 			next_connection_id: Default::default(),
-			keypair: keypair1.clone(),
+			authentic_keypair: Arc::new(AuthenticKeypair::new(&keypair1).unwrap()),
 			tx: event_tx1,
 			bandwidth_sink: bandwidth_sink.clone(),
 
@@ -902,7 +921,7 @@ mod tests {
 			executor: Arc::new(DefaultExecutor {}),
 			next_substream_id: Default::default(),
 			next_connection_id: Default::default(),
-			keypair: keypair2.clone(),
+			authentic_keypair: Arc::new(AuthenticKeypair::new(&keypair2).unwrap()),
 			tx: event_tx2,
 			bandwidth_sink: bandwidth_sink.clone(),
 
@@ -1004,7 +1023,7 @@ mod tests {
 			executor: Arc::new(DefaultExecutor {}),
 			next_substream_id: Default::default(),
 			next_connection_id: Default::default(),
-			keypair: keypair1.clone(),
+			authentic_keypair: Arc::new(AuthenticKeypair::new(&keypair1).unwrap()),
 			tx: event_tx1,
 			bandwidth_sink: bandwidth_sink.clone(),
 
@@ -1044,7 +1063,7 @@ mod tests {
 			executor: Arc::new(DefaultExecutor {}),
 			next_substream_id: Default::default(),
 			next_connection_id: Default::default(),
-			keypair: keypair2.clone(),
+			authentic_keypair: Arc::new(AuthenticKeypair::new(&keypair2).unwrap()),
 			tx: event_tx2,
 			bandwidth_sink: bandwidth_sink.clone(),
 

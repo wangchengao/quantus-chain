@@ -1223,6 +1223,83 @@ fn unavailable_task_does_not_cause_next_task_loss() {
 	});
 }
 
+/// A task held back by `Config::Postponed` counts as serviced work, so a following task that
+/// only exceeds the *remaining* weight is kept for a later block instead of being
+/// misclassified as permanently overweight and deleted.
+#[test]
+fn postponed_task_does_not_cause_next_task_loss() {
+	let max_weight: Weight = <Test as Config>::MaximumWeight::get();
+	new_test_ext().execute_with(|| {
+		PostponedLog::set(Some(1));
+		let held_back =
+			RuntimeCall::Logger(LoggerCall::log { i: 1, weight: Weight::from_parts(10, 0) });
+		let held_back_address = Scheduler::do_schedule(
+			DispatchTime::At(4),
+			0,
+			root(),
+			Preimage::bound(held_back).unwrap(),
+		)
+		.unwrap();
+
+		// Fits the scheduler's budget on its own, but not once the task ahead of it has been
+		// serviced.
+		let heavy = RuntimeCall::Logger(LoggerCall::log {
+			i: 2,
+			weight: max_weight - Weight::from_parts(500, 0),
+		});
+		assert_ok!(Scheduler::do_schedule(
+			DispatchTime::At(4),
+			1,
+			root(),
+			Preimage::bound(heavy).unwrap(),
+		));
+
+		run_to_block(4);
+		assert!(logger::log().is_empty());
+		assert!(!System::events().iter().any(|e| matches!(
+			e.event,
+			RuntimeEvent::Scheduler(crate::Event::PermanentlyOverweight { .. })
+		)));
+
+		assert_ok!(Scheduler::do_cancel(None, held_back_address));
+		run_to_block(5);
+		assert_eq!(logger::log(), vec![(root(), 2u32)]);
+	});
+}
+
+/// Agendas left incomplete by earlier blocks get at most half of the scheduler's weight, so
+/// the tasks they hold cannot keep the agenda that is due now from being serviced.
+#[test]
+fn backlog_leaves_weight_for_the_due_agenda() {
+	let max_weight: Weight = <Test as Config>::MaximumWeight::get();
+	new_test_ext().execute_with(|| {
+		let schedule = |when, i, weight| {
+			let call = RuntimeCall::Logger(LoggerCall::log { i, weight });
+			assert_ok!(Scheduler::do_schedule(
+				DispatchTime::At(when),
+				0,
+				root(),
+				Preimage::bound(call).unwrap(),
+			));
+		};
+		schedule(4, 1, max_weight / 10 * 6);
+		schedule(5, 1, max_weight / 10 * 3);
+		schedule(6, 2, max_weight / 10 * 3);
+
+		PostponedLog::set(Some(1));
+		run_to_block(5);
+		assert!(logger::log().is_empty());
+
+		// Both held-back tasks may run now, but together they would leave no room for the
+		// task that is due.
+		PostponedLog::set(None);
+		run_to_block(6);
+		assert_eq!(logger::log(), vec![(root(), 1u32), (root(), 2u32)]);
+		run_to_block(7);
+		assert_eq!(logger::log(), vec![(root(), 1u32), (root(), 2u32), (root(), 1u32)]);
+	});
+}
+
 #[test]
 fn scheduler_respects_priority_ordering() {
 	let max_weight: Weight = <Test as Config>::MaximumWeight::get();
@@ -2207,6 +2284,147 @@ fn lowest_priority_tasks_cannot_crowd_out_high_priority_tasks() {
 	});
 }
 
+/// `free_slots` answers exactly the question `do_schedule` would answer with
+/// `Exhausted`, for both priority tiers, so a caller can keep a doomed schedule out
+/// of a block.
+#[test]
+fn free_slots_tracks_agenda_admission() {
+	use frame_support::traits::schedule::LOWEST_PRIORITY;
+
+	let max: u32 = <Test as Config>::MaxScheduledPerBlock::get();
+	let reserved: u32 = (max / 5).max(1).min(max.saturating_sub(1));
+
+	new_test_ext().execute_with(|| {
+		let call =
+			RuntimeCall::Logger(LoggerCall::log { i: 42, weight: Weight::from_parts(10, 0) });
+		let bound = Preimage::bound(call).unwrap();
+
+		assert_eq!(Scheduler::free_slots(DispatchTime::At(4), LOWEST_PRIORITY), max - reserved);
+		assert_eq!(Scheduler::free_slots(DispatchTime::At(4), 63), max);
+
+		for remaining in (0..max - reserved).rev() {
+			assert_ok!(Scheduler::do_schedule(
+				DispatchTime::At(4),
+				LOWEST_PRIORITY,
+				root(),
+				bound.clone()
+			));
+			assert_eq!(Scheduler::free_slots(DispatchTime::At(4), LOWEST_PRIORITY), remaining);
+		}
+		assert_noop!(
+			Scheduler::do_schedule(DispatchTime::At(4), LOWEST_PRIORITY, root(), bound.clone()),
+			DispatchError::Exhausted
+		);
+		// The reserve is still open to higher priorities, and the two tiers agree
+		// with `push_to_agenda` as the reserve fills.
+		assert_eq!(Scheduler::free_slots(DispatchTime::At(4), 63), reserved);
+		assert_ok!(Scheduler::do_schedule(DispatchTime::At(4), 63, root(), bound.clone()));
+		assert_eq!(Scheduler::free_slots(DispatchTime::At(4), 63), reserved - 1);
+		assert_eq!(Scheduler::free_slots(DispatchTime::At(4), LOWEST_PRIORITY), 0);
+
+		// Another block is untouched, a block in the past can never be scheduled.
+		assert_eq!(Scheduler::free_slots(DispatchTime::At(5), LOWEST_PRIORITY), max - reserved);
+		run_to_block(4);
+		assert_eq!(Scheduler::free_slots(DispatchTime::At(4), 63), 0);
+		assert_eq!(Scheduler::agenda_for(DispatchTime::At(4)), None);
+	});
+}
+
+/// A named task is reported in the agenda `agenda_for` resolves its schedule time
+/// to, and cancelling it gives that agenda one slot back, so a caller can credit
+/// a cancel it is about to dispatch against a schedule in the same agenda.
+#[test]
+fn agenda_of_follows_a_named_task_until_it_is_cancelled() {
+	use frame_support::traits::schedule::LOWEST_PRIORITY;
+
+	let max: u32 = <Test as Config>::MaxScheduledPerBlock::get();
+	let reserved: u32 = (max / 5).max(1).min(max.saturating_sub(1));
+
+	new_test_ext().execute_with(|| {
+		let call =
+			RuntimeCall::Logger(LoggerCall::log { i: 42, weight: Weight::from_parts(10, 0) });
+		let bound = Preimage::bound(call).unwrap();
+		let when =
+			Scheduler::agenda_for(DispatchTime::After(BlockNumberOrTimestamp::BlockNumber(3)))
+				.unwrap();
+		assert_eq!(when, BlockNumberOrTimestamp::BlockNumber(4));
+
+		assert_eq!(Scheduler::agenda_of(&[1u8; 32]), None);
+		assert_ok!(Scheduler::do_schedule_named(
+			[1u8; 32],
+			DispatchTime::After(BlockNumberOrTimestamp::BlockNumber(3)),
+			LOWEST_PRIORITY,
+			root(),
+			bound.clone(),
+		));
+		assert_ok!(Scheduler::do_schedule_named(
+			[2u8; 32],
+			DispatchTime::At(9),
+			LOWEST_PRIORITY,
+			root(),
+			bound,
+		));
+		assert_eq!(Scheduler::agenda_of(&[1u8; 32]), Some(when));
+		assert_eq!(Scheduler::agenda_of(&[2u8; 32]), Some(BlockNumberOrTimestamp::BlockNumber(9)));
+		assert_eq!(Scheduler::occupied_slots(when), 1);
+		assert_eq!(Scheduler::free_slots_in(when, LOWEST_PRIORITY), max - reserved - 1);
+
+		assert_ok!(Scheduler::do_cancel_named(None, [1u8; 32]));
+		assert_eq!(Scheduler::agenda_of(&[1u8; 32]), None);
+		assert_eq!(Scheduler::occupied_slots(when), 0);
+		assert_eq!(Scheduler::free_slots_in(when, LOWEST_PRIORITY), max - reserved);
+		assert_eq!(Scheduler::free_slots_in(BlockNumberOrTimestamp::BlockNumber(9), 63), max - 1);
+	});
+}
+
+/// Occupancy counts every task whatever its priority, so it can exceed the
+/// `LOWEST_PRIORITY` capacity while the saturated free-slot count reads zero.
+/// Cancelling a low-priority task from such an agenda does not free a
+/// low-priority slot until the excess is gone.
+#[test]
+fn occupancy_above_the_low_priority_cap_is_not_lost() {
+	use frame_support::traits::schedule::LOWEST_PRIORITY;
+
+	let max: u32 = <Test as Config>::MaxScheduledPerBlock::get();
+	let low_cap = Scheduler::agenda_capacity(LOWEST_PRIORITY);
+	assert!(low_cap < max);
+
+	new_test_ext().execute_with(|| {
+		let call =
+			RuntimeCall::Logger(LoggerCall::log { i: 42, weight: Weight::from_parts(10, 0) });
+		let bound = Preimage::bound(call).unwrap();
+		let when = BlockNumberOrTimestamp::BlockNumber(4);
+
+		for i in 0..low_cap {
+			assert_ok!(Scheduler::do_schedule_named(
+				[i as u8; 32],
+				DispatchTime::At(4),
+				LOWEST_PRIORITY,
+				root(),
+				bound.clone(),
+			));
+		}
+		assert_ok!(Scheduler::do_schedule(DispatchTime::At(4), 63, root(), bound.clone()));
+		assert_eq!(Scheduler::occupied_slots(when), low_cap + 1);
+		assert_eq!(Scheduler::free_slots_in(when, LOWEST_PRIORITY), 0);
+
+		// One low-priority cancel leaves occupancy at the cap: still full for
+		// `LOWEST_PRIORITY`, exactly as `push_to_agenda` judges it.
+		assert_ok!(Scheduler::do_cancel_named(None, [0u8; 32]));
+		assert_eq!(Scheduler::occupied_slots(when), low_cap);
+		assert_eq!(Scheduler::free_slots_in(when, LOWEST_PRIORITY), 0);
+		assert_noop!(
+			Scheduler::do_schedule(DispatchTime::At(4), LOWEST_PRIORITY, root(), bound.clone()),
+			DispatchError::Exhausted
+		);
+
+		assert_ok!(Scheduler::do_cancel_named(None, [1u8; 32]));
+		assert_eq!(Scheduler::occupied_slots(when), low_cap - 1);
+		assert_eq!(Scheduler::free_slots_in(when, LOWEST_PRIORITY), 1);
+		assert_ok!(Scheduler::do_schedule(DispatchTime::At(4), LOWEST_PRIORITY, root(), bound));
+	});
+}
+
 /// Cancelling and scheduling does not overflow the agenda but fills holes.
 #[test]
 fn scheduler_v3_anon_cancel_and_schedule_fills_holes() {
@@ -3064,6 +3282,8 @@ fn timestamp_incomplete_processing_across_multiple_buckets() {
 		// - service_agenda_base() weight for each bucket processed
 		// - dispatch overhead for each task
 		// - storage read/write overhead
+		// And why not 3? The buckets left over from earlier blocks get half of the weight, the
+		// other half is kept for the bucket that is due.
 
 		println!("\n=== EXECUTION ===");
 		MockTimestamp::set_timestamp(75000);
@@ -3115,19 +3335,16 @@ fn timestamp_incomplete_processing_across_multiple_buckets() {
 					);
 				}
 
-				// Based on the output, we expect 3 tasks in first block
-				assert_eq!(
-					tasks_executed_this_block, 3,
-					"Expected 3 tasks in first block based on weight limits"
-				);
-				assert_eq!(incomplete_after, Some(60000), "Should be incomplete at bucket 60000");
-			} else if block == 2 {
-				// Second block: should complete remaining tasks
 				assert_eq!(
 					tasks_executed_this_block, 2,
-					"Expected 2 remaining tasks in second block"
+					"Expected 2 tasks in first block based on weight limits"
 				);
-				assert_eq!(total_executed, 5, "Should have executed all 5 tasks by second block");
+				assert_eq!(incomplete_after, Some(50000), "Should be incomplete at bucket 50000");
+			} else if block == 2 {
+				assert_eq!(tasks_executed_this_block, 2, "Expected 2 tasks in second block");
+				assert_eq!(incomplete_after, Some(70000), "Should be incomplete at bucket 70000");
+			} else {
+				assert_eq!(total_executed, 5, "Should have executed all 5 tasks by third block");
 				assert_eq!(
 					incomplete_after, None,
 					"Should have no incomplete timestamp after all tasks executed"
@@ -3149,8 +3366,8 @@ fn timestamp_incomplete_processing_across_multiple_buckets() {
 		// All tasks should eventually execute
 		assert_eq!(total_executed, 5, "All 5 tasks should eventually execute");
 		assert!(
-			block <= 3,
-			"Should complete within 2 blocks (block counter is 3 after 2 executions)"
+			block <= 4,
+			"Should complete within 3 blocks (block counter is 4 after 3 executions)"
 		);
 
 		// After all processing is complete, IncompleteTimestampSince should be None
@@ -4443,5 +4660,179 @@ fn schedule_oversized_call_does_not_leak_preimage_request() {
 		// The single request reference is dropped on execution, fully cleaning up the preimage.
 		assert!(!Preimage::is_requested(&hash));
 		assert!(Preimage::len(&hash).is_none());
+	});
+}
+
+/// Fills every `LOWEST_PRIORITY` slot of the agenda `when` resolves to.
+fn fill_lowest_priority_slots(when: DispatchTime<u64, u64>) {
+	use frame_support::traits::schedule::LOWEST_PRIORITY;
+
+	let filler = RuntimeCall::Logger(LoggerCall::log { i: 1, weight: Weight::from_parts(10, 0) });
+	for _ in 0..Scheduler::free_slots(when, LOWEST_PRIORITY) {
+		assert_ok!(Scheduler::do_schedule(
+			when,
+			LOWEST_PRIORITY,
+			root(),
+			Preimage::bound(filler.clone()).unwrap(),
+		));
+	}
+}
+
+/// A full agenda fails a schedule made through the traits, whose callers slide on their
+/// own, and moves one made through a dispatchable to the next agenda.
+#[test]
+fn schedule_dispatchables_slide_past_a_full_agenda() {
+	use frame_support::traits::schedule::LOWEST_PRIORITY;
+
+	new_test_ext().execute_with(|| {
+		let call =
+			RuntimeCall::Logger(LoggerCall::log { i: 42, weight: Weight::from_parts(10, 0) });
+		let after = BlockNumberOrTimestamp::BlockNumber(3);
+		let full = BlockNumberOrTimestamp::BlockNumber(4);
+		let next = BlockNumberOrTimestamp::BlockNumber(5);
+		fill_lowest_priority_slots(DispatchTime::At(4));
+		let capacity = Scheduler::occupied_slots(full);
+
+		assert_noop!(
+			Scheduler::do_schedule(
+				DispatchTime::At(4),
+				LOWEST_PRIORITY,
+				root(),
+				Preimage::bound(call.clone()).unwrap(),
+			),
+			DispatchError::Exhausted
+		);
+
+		assert_ok!(Scheduler::schedule(
+			RuntimeOrigin::root(),
+			4,
+			LOWEST_PRIORITY,
+			Box::new(call.clone())
+		));
+		assert_ok!(Scheduler::schedule_named(
+			RuntimeOrigin::root(),
+			[1u8; 32],
+			4,
+			LOWEST_PRIORITY,
+			Box::new(call.clone())
+		));
+		assert_ok!(Scheduler::schedule_after(
+			RuntimeOrigin::root(),
+			after,
+			LOWEST_PRIORITY,
+			Box::new(call.clone())
+		));
+		assert_ok!(Scheduler::schedule_named_after(
+			RuntimeOrigin::root(),
+			[2u8; 32],
+			after,
+			LOWEST_PRIORITY,
+			Box::new(call)
+		));
+
+		assert_eq!(Scheduler::occupied_slots(full), capacity);
+		assert_eq!(Scheduler::occupied_slots(next), 4);
+		assert_eq!(Lookup::<Test>::get([1u8; 32]), Some((next, 1)));
+		assert_eq!(Lookup::<Test>::get([2u8; 32]), Some((next, 3)));
+
+		run_to_block(5);
+		assert_eq!(logger::log().iter().filter(|(_, i)| *i == 42).count(), 4);
+	});
+}
+
+#[test]
+fn schedule_after_slides_to_the_next_timestamp_bucket() {
+	use frame_support::traits::schedule::LOWEST_PRIORITY;
+
+	new_test_ext().execute_with(|| {
+		let bucket = <Test as Config>::TimestampBucketSize::get();
+		let after = BlockNumberOrTimestamp::Timestamp(bucket / 2);
+		let full = BlockNumberOrTimestamp::Timestamp(2 * bucket);
+		fill_lowest_priority_slots(DispatchTime::After(after));
+		let capacity = Scheduler::occupied_slots(full);
+
+		assert_ok!(Scheduler::schedule_after(
+			RuntimeOrigin::root(),
+			after,
+			LOWEST_PRIORITY,
+			Box::new(RuntimeCall::Logger(LoggerCall::log {
+				i: 42,
+				weight: Weight::from_parts(10, 0)
+			}))
+		));
+
+		assert_eq!(Scheduler::occupied_slots(full), capacity);
+		assert_eq!(Scheduler::occupied_slots(BlockNumberOrTimestamp::Timestamp(3 * bucket)), 1);
+	});
+}
+
+/// A schedule slides at most `MAX_AGENDA_SLIDES` agendas, and fails without a trace once
+/// those are full as well.
+#[test]
+fn schedule_slide_is_bounded() {
+	use frame_support::traits::schedule::LOWEST_PRIORITY;
+
+	new_test_ext().execute_with(|| {
+		let call =
+			RuntimeCall::Logger(LoggerCall::log { i: 42, weight: Weight::from_parts(10, 0) });
+		let last = 4 + u64::from(MAX_AGENDA_SLIDES);
+		for block in 4..last {
+			fill_lowest_priority_slots(DispatchTime::At(block));
+		}
+
+		assert_ok!(Scheduler::schedule(
+			RuntimeOrigin::root(),
+			4,
+			LOWEST_PRIORITY,
+			Box::new(call.clone())
+		));
+		assert_eq!(Scheduler::occupied_slots(BlockNumberOrTimestamp::BlockNumber(last)), 1);
+
+		fill_lowest_priority_slots(DispatchTime::At(last));
+		assert_noop!(
+			Scheduler::schedule(RuntimeOrigin::root(), 4, LOWEST_PRIORITY, Box::new(call)),
+			DispatchError::Exhausted
+		);
+	});
+}
+
+/// A failed task whose retry agenda is full retries in the next agenda with room, and
+/// keeps its remaining retries.
+#[test]
+fn retry_slides_past_a_full_agenda() {
+	use frame_support::traits::schedule::LOWEST_PRIORITY;
+
+	new_test_ext().execute_with(|| {
+		// The call fails until block 8.
+		Threshold::<Test>::put((8, 100));
+		let call =
+			RuntimeCall::Logger(LoggerCall::timed_log { i: 20, weight: Weight::from_parts(10, 0) });
+		let period = BlockNumberOrTimestamp::BlockNumber(1);
+		assert_ok!(Scheduler::do_schedule(
+			DispatchTime::At(4),
+			LOWEST_PRIORITY,
+			root(),
+			Preimage::bound(call).unwrap(),
+		));
+		assert_ok!(Scheduler::set_retry(
+			root().into(),
+			(BlockNumberOrTimestamp::BlockNumber(4), 0),
+			10,
+			period
+		));
+		fill_lowest_priority_slots(DispatchTime::At(5));
+
+		run_to_block(4);
+		assert_eq!(
+			Retries::<Test>::iter().collect::<Vec<_>>(),
+			vec![(
+				(BlockNumberOrTimestamp::BlockNumber(6), 0),
+				RetryConfig { total_retries: 10, remaining: 9, period }
+			)]
+		);
+
+		run_to_block(8);
+		assert!(logger::log().contains(&(root(), 20)));
+		assert_eq!(Retries::<Test>::iter().count(), 0);
 	});
 }

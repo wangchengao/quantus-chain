@@ -32,10 +32,7 @@ use sp_api::ProvideRuntimeApi;
 use sp_blockchain::HeaderBackend;
 use sp_consensus::{BlockOrigin, Proposal};
 use sp_consensus_qpow::{QPoWApi, Seal, POW_ENGINE_ID};
-use sp_runtime::{
-	traits::{Block as BlockT, Header as HeaderT},
-	DigestItem,
-};
+use sp_runtime::{traits::Block as BlockT, DigestItem};
 use std::{
 	pin::Pin,
 	sync::{
@@ -236,11 +233,10 @@ impl AuthoringGate {
 }
 
 /// Mining worker that exposes structs to query the current block template and submit mined blocks.
-pub struct MiningHandle<Block: BlockT, AC, L: sc_consensus::JustificationSyncLink<Block>, Proof> {
+pub struct MiningHandle<Block: BlockT, AC, Proof> {
 	version: TemplateVersionSignal,
 	authoring_gate: AuthoringGate,
 	client: Arc<AC>,
-	justification_sync_link: Arc<L>,
 	templates: Arc<Mutex<Templates<Proposal<Block, Proof>>>>,
 	block_import: Arc<BoxBlockImport<Block>>,
 	// Rebuild-request channel shared with the template-building task, so mining can be
@@ -249,12 +245,11 @@ pub struct MiningHandle<Block: BlockT, AC, L: sc_consensus::JustificationSyncLin
 	rebuild_notify: futures::channel::mpsc::Sender<()>,
 }
 
-impl<Block, AC, L, Proof> MiningHandle<Block, AC, L, Proof>
+impl<Block, AC, Proof> MiningHandle<Block, AC, Proof>
 where
 	Block: BlockT<Hash = H256>,
 	AC: ProvideRuntimeApi<Block> + HeaderBackend<Block>,
 	AC::Api: QPoWApi<Block>,
-	L: sc_consensus::JustificationSyncLink<Block>,
 {
 	fn increment_version(&self) {
 		self.version.increment();
@@ -263,7 +258,6 @@ where
 	pub(crate) fn new(
 		client: Arc<AC>,
 		block_import: BoxBlockImport<Block>,
-		justification_sync_link: L,
 		pending_rebuild: Arc<Mutex<Option<Block::Hash>>>,
 		rebuild_notify: futures::channel::mpsc::Sender<()>,
 	) -> Self {
@@ -271,7 +265,6 @@ where
 			version: TemplateVersionSignal::new(),
 			authoring_gate: AuthoringGate::default(),
 			client,
-			justification_sync_link: Arc::new(justification_sync_link),
 			templates: Arc::new(Mutex::new(Templates::new())),
 			block_import: Arc::new(block_import),
 			pending_rebuild,
@@ -412,8 +405,6 @@ where
 		import_block.state_action =
 			StateAction::ApplyChanges(StorageChanges::Changes(proposal.storage_changes));
 
-		let block_number = *import_block.header.number();
-		let post_hash = import_block.post_header().hash();
 		let import_result = self.block_import.import_block(import_block).await;
 
 		let imported =
@@ -423,9 +414,6 @@ where
 			templates.finish(parent, imported);
 			self.increment_version();
 		}
-		if let Ok(res) = &import_result {
-			res.handle_justification(&post_hash, block_number, &self.justification_sync_link);
-		}
 		if !imported {
 			warn!(target: LOG_TARGET, "Unable to import mined block: {:?}", import_result);
 			self.request_rebuild();
@@ -434,18 +422,16 @@ where
 	}
 }
 
-impl<Block, AC, L, Proof> Clone for MiningHandle<Block, AC, L, Proof>
+impl<Block, AC, Proof> Clone for MiningHandle<Block, AC, Proof>
 where
 	Block: BlockT<Hash = H256>,
 	AC: ProvideRuntimeApi<Block>,
-	L: sc_consensus::JustificationSyncLink<Block>,
 {
 	fn clone(&self) -> Self {
 		Self {
 			version: self.version.clone(),
 			authoring_gate: self.authoring_gate.clone(),
 			client: self.client.clone(),
-			justification_sync_link: self.justification_sync_link.clone(),
 			templates: self.templates.clone(),
 			block_import: self.block_import.clone(),
 			pending_rebuild: self.pending_rebuild.clone(),

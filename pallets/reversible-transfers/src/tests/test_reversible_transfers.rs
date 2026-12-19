@@ -1,8 +1,8 @@
 use crate::tests::mock::*; // Import mock runtime and types
 use crate::*; // Import items from parent module (lib.rs)
 use frame_support::{
-	assert_err, assert_ok,
-	traits::{fungible::InspectHold, Time},
+	assert_err, assert_noop, assert_ok,
+	traits::{fungible::InspectHold, schedule::LOWEST_PRIORITY, Time},
 };
 use pallet_scheduler::Agenda;
 use qp_scheduler::{BlockNumberOrTimestamp, ScheduleNamed};
@@ -423,7 +423,7 @@ fn schedule_transfer_with_timestamp_works() {
 		MockTimestamp::<Test>::set_timestamp(
 			expected_timestamp.as_timestamp().unwrap() - timestamp_bucket_size + 1,
 		);
-		run_to_block(2);
+		run_to_block(System::block_number() + MinDelayPeriodBlocks::get());
 		let eps: Balance = 10; // tolerate tiny fee differences
 		assert!(approx_eq_balance(Balances::free_balance(&user), user_balance - amount, eps));
 		assert_eq!(Balances::free_balance(&dest_user), dest_user_balance + amount);
@@ -1190,7 +1190,10 @@ fn full_flow_execute_with_timestamp_delay_works() {
 		MockTimestamp::<Test>::set_timestamp(
 			expected_execution_time.as_timestamp().unwrap() - TimestampBucketSize::get(),
 		);
-		run_to_block(2);
+		let executable_from = System::block_number() + MinDelayPeriodBlocks::get();
+		run_to_block(executable_from - 1);
+		assert!(ReversibleTransfers::pending_dispatches(tx_id).is_some());
+		run_to_block(executable_from);
 
 		let expected_event = Event::TransactionExecuted { tx_id, result: Ok(().into()) };
 		assert!(
@@ -1952,16 +1955,15 @@ fn scheduled_transfers_cannot_crowd_out_high_priority_tasks() {
 		}
 		assert_eq!(Agenda::<Test>::get(execute_block).len() as u32, max - reserved);
 
-		// Further transfers targeting the same block are rejected.
-		assert_err!(
-			ReversibleTransfers::schedule_transfer_with_delay(
-				RuntimeOrigin::signed(sender.clone()),
-				recipient.clone(),
-				amount,
-				delay,
-			),
-			Error::<Test>::SchedulingFailed
-		);
+		// A further transfer targeting the same block slides to the next one.
+		assert_ok!(ReversibleTransfers::schedule_transfer_with_delay(
+			RuntimeOrigin::signed(sender.clone()),
+			recipient.clone(),
+			amount,
+			delay,
+		));
+		assert_eq!(Agenda::<Test>::get(execute_block).len() as u32, max - reserved);
+		assert_eq!(Agenda::<Test>::get(agenda_after(execute_block, 1)).len(), 1);
 
 		// A high-priority task (governance enactment is scheduled at priority 63) still
 		// fits into the reserved headroom of the same block.
@@ -1971,5 +1973,144 @@ fn scheduled_transfers_cannot_crowd_out_high_priority_tasks() {
 			63,
 			Box::new(RuntimeCall::System(frame_system::Call::remark { remark: vec![] })),
 		));
+	});
+}
+
+/// The agenda `agendas` after `first`.
+fn agenda_after(
+	first: BlockNumberOrTimestamp<u64, u64>,
+	agendas: u64,
+) -> BlockNumberOrTimestamp<u64, u64> {
+	match first {
+		BlockNumberOrTimestamp::BlockNumber(block) =>
+			BlockNumberOrTimestamp::BlockNumber(block + agendas),
+		BlockNumberOrTimestamp::Timestamp(bucket) =>
+			BlockNumberOrTimestamp::Timestamp(bucket + agendas * TimestampBucketSize::get()),
+	}
+}
+
+/// Anyone can fill the agenda a high-security account's transfers target with
+/// one-time transfers. The account's transfer then slides to the first later agenda
+/// with room, for block and timestamp delays alike, and fails only once the
+/// `MAX_SCHEDULE_RETRIES` agendas after the target are full as well.
+#[test]
+fn transfer_slides_past_full_agendas() {
+	for delay in [
+		BlockNumberOrTimestamp::BlockNumber(10),
+		BlockNumberOrTimestamp::Timestamp(10 * TimestampBucketSize::get()),
+	] {
+		new_test_ext().execute_with(|| {
+			System::set_block_number(1);
+			let victim = charlie();
+			assert_ok!(ReversibleTransfers::set_high_security(
+				RuntimeOrigin::signed(victim.clone()),
+				delay,
+				bob(),
+			));
+			let schedule = || {
+				ReversibleTransfers::schedule_transfer(
+					RuntimeOrigin::signed(victim.clone()),
+					ferdie(),
+					100,
+				)
+			};
+			let target =
+				Scheduler::agenda_for(ReversibleTransfers::dispatch_time_for(&delay)).unwrap();
+			let last = agenda_after(target, MAX_SCHEDULE_RETRIES.into());
+			let capacity = Scheduler::agenda_capacity(LOWEST_PRIORITY);
+
+			// Aimed at the target, the filler transfers slide into the agendas after it.
+			for transfer in 0..MAX_SCHEDULE_RETRIES * capacity {
+				let filler = account_id(100 + (transfer / MaxPendingPerAccount::get()) as u8);
+				assert_ok!(ReversibleTransfers::schedule_transfer_with_delay(
+					RuntimeOrigin::signed(filler.clone()),
+					filler,
+					1,
+					delay,
+				));
+			}
+			assert_eq!(Scheduler::free_slots_in(last, LOWEST_PRIORITY), capacity);
+
+			assert_ok!(schedule());
+			let tx_id = PendingTransfersBySender::<Test>::get(&victim)[0];
+			let schedule_id = ReversibleTransfers::make_schedule_id(&tx_id).unwrap();
+			assert_eq!(Scheduler::agenda_of(&schedule_id), Some(last));
+			let execute_at = System::events()
+				.into_iter()
+				.rev()
+				.find_map(|record| match record.event {
+					RuntimeEvent::ReversibleTransfers(Event::TransactionScheduled {
+						execute_at,
+						..
+					}) => Some(execute_at),
+					_ => None,
+				})
+				.unwrap();
+			assert_eq!(Scheduler::agenda_for(execute_at), Some(last));
+
+			for _ in 1..capacity {
+				assert_ok!(schedule());
+			}
+			assert_noop!(schedule(), Error::<Test>::SchedulingFailed);
+		});
+	}
+}
+
+#[test]
+fn backfill_records_pending_transfers_over_several_steps() {
+	use frame_support::{
+		migrations::{SteppedMigration, SteppedMigrationError},
+		traits::{GetStorageVersion, StorageVersion},
+		weights::WeightMeter,
+	};
+	use migrations::v1::RecordExecutableFrom;
+
+	new_test_ext().execute_with(|| {
+		System::set_block_number(1);
+		let schedule = |delay| {
+			let tx_id = calculate_tx_id::<Test>(charlie(), &transfer_call(dave(), 10_000));
+			assert_ok!(ReversibleTransfers::schedule_transfer_with_delay(
+				RuntimeOrigin::signed(charlie()),
+				dave(),
+				10_000,
+				delay,
+			));
+			tx_id
+		};
+		let by_block = schedule(BlockNumberOrTimestamp::BlockNumber(50));
+		let by_timestamp = [10, 20]
+			.map(|buckets| BlockNumberOrTimestamp::Timestamp(buckets * TimestampBucketSize::get()))
+			.map(schedule);
+		let recorded_at_scheduling = ExecutableFrom::<Test>::get(by_block);
+		assert!(recorded_at_scheduling.is_some());
+
+		// As the runtime before `ExecutableFrom` left them.
+		let _ = ExecutableFrom::<Test>::clear(u32::MAX, None);
+		StorageVersion::new(0).put::<ReversibleTransfers>();
+
+		let transfer_weight = <Test as frame_system::Config>::DbWeight::get().reads_writes(3, 1);
+		let step = |cursor, transfers: u64| {
+			let mut meter = WeightMeter::with_limit(transfer_weight * (1 + transfers));
+			RecordExecutableFrom::<Test>::step(cursor, &mut meter)
+		};
+		assert!(matches!(step(None, 0), Err(SteppedMigrationError::InsufficientWeight { .. })));
+
+		System::set_block_number(20);
+		let mut cursor = None;
+		for recorded in 1..=3 {
+			cursor = step(cursor, 1).unwrap();
+			assert!(cursor.is_some());
+			assert_eq!(ExecutableFrom::<Test>::iter().count(), recorded);
+			assert_eq!(ReversibleTransfers::on_chain_storage_version(), 0);
+			System::set_block_number(System::block_number() + 1);
+		}
+		assert!(step(cursor, 1).unwrap().is_none());
+		assert_eq!(ReversibleTransfers::on_chain_storage_version(), 1);
+
+		assert_eq!(ExecutableFrom::<Test>::get(by_block), recorded_at_scheduling);
+		for tx_id in by_timestamp {
+			assert_eq!(ExecutableFrom::<Test>::get(tx_id), Some(20 + MinDelayPeriodBlocks::get()));
+		}
+		assert_ok!(ReversibleTransfers::do_try_state());
 	});
 }

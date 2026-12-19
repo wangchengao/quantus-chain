@@ -21,13 +21,18 @@ mod tests;
 
 #[cfg(feature = "runtime-benchmarks")]
 pub mod benchmarking;
+pub mod migrations;
 pub mod weights;
 pub use weights::WeightInfo;
 
 use alloc::vec::Vec;
 use frame_support::{
+	migrations::MultiStepMigrator,
 	pallet_prelude::*,
-	traits::tokens::{Fortitude, Restriction},
+	traits::{
+		tokens::{Fortitude, Restriction},
+		Contains, IsSubType,
+	},
 };
 use frame_system::pallet_prelude::*;
 use qp_scheduler::{BlockNumberOrTimestamp, DispatchTime, ScheduleNamed};
@@ -125,6 +130,28 @@ impl<T: Config> Pallet<T> {
 	}
 }
 
+/// How many agendas past the one it targets a scheduled transfer may slide while each
+/// agenda before has no `LOWEST_PRIORITY` slot left.
+pub const MAX_SCHEDULE_RETRIES: u32 = 16;
+
+/// Matches an `execute_transfer` that has to wait: a multi-block migration is keeping every
+/// `cancel` out of the block, or the transfer has not yet been through the blocks recorded in
+/// [`ExecutableFrom`]. Used as the scheduler's `Postponed` filter.
+pub struct ExecutionTooEarly<T>(PhantomData<T>);
+
+impl<T: Config> Contains<RuntimeCallOf<T>> for ExecutionTooEarly<T>
+where
+	RuntimeCallOf<T>: IsSubType<Call<T>>,
+{
+	fn contains(call: &RuntimeCallOf<T>) -> bool {
+		let Some(Call::execute_transfer { tx_id }) = call.is_sub_type() else { return false };
+		T::MultiBlockMigrator::ongoing() ||
+			ExecutableFrom::<T>::get(tx_id).is_some_and(|executable_from| {
+				Pallet::<T>::cancellable_blocks() < executable_from
+			})
+	}
+}
+
 /// Type alias for this config's `BlockNumberOrTimestamp`.
 pub type BlockNumberOrTimestampOf<T> =
 	BlockNumberOrTimestamp<BlockNumberFor<T>, <T as Config>::Moment>;
@@ -193,7 +220,7 @@ pub mod pallet {
 	///
 	/// This establishes an explicit baseline for future storage migrations.
 	/// Increment this and add a migration hook when storage layout changes.
-	const STORAGE_VERSION: StorageVersion = StorageVersion::new(0);
+	const STORAGE_VERSION: StorageVersion = StorageVersion::new(1);
 
 	#[pallet::pallet]
 	#[pallet::storage_version(STORAGE_VERSION)]
@@ -341,6 +368,17 @@ pub mod pallet {
 	// `HighSecuritySet` events let an offchain indexer (Subsquid) answer
 	// "which accounts do I guard?". A bounded on-chain index would let a
 	// stranger fill a popular guardian's slots with unwanted enrollments.
+
+	/// Blocks in which a multi-block migration kept every extrinsic, and so every `cancel`, out.
+	#[pallet::storage]
+	pub type WithheldBlocks<T: Config> = StorageValue<_, BlockNumberFor<T>, ValueQuery>;
+
+	/// The [`Pallet::cancellable_blocks`] count a pending transfer waits for before it executes:
+	/// the count when it was scheduled plus its delay in blocks, or plus
+	/// [`Config::MinDelayPeriodBlocks`] for a timestamp delay.
+	#[pallet::storage]
+	pub type ExecutableFrom<T: Config> =
+		StorageMap<_, Blake2_128Concat, T::Hash, BlockNumberFor<T>, OptionQuery>;
 
 	/// Monotonically increasing counter used to generate unique transaction IDs.
 	/// Each scheduled transfer increments this value to ensure no two transfers
@@ -683,6 +721,7 @@ pub mod pallet {
 
 				// Release succeeded - now remove metadata and cancel scheduler
 				PendingTransfers::<T>::remove(tx_id);
+				ExecutableFrom::<T>::remove(tx_id);
 
 				if let Ok(id) = Self::make_schedule_id(tx_id) {
 					if let Err(e) = T::Scheduler::cancel_named(id) {
@@ -741,6 +780,15 @@ pub mod pallet {
 
 	#[pallet::hooks]
 	impl<T: Config> Hooks<BlockNumberFor<T>> for Pallet<T> {
+		fn on_initialize(_: BlockNumberFor<T>) -> Weight {
+			if T::MultiBlockMigrator::ongoing() {
+				WithheldBlocks::<T>::mutate(|blocks| blocks.saturating_inc());
+				T::DbWeight::get().reads_writes(2, 1)
+			} else {
+				T::DbWeight::get().reads(1)
+			}
+		}
+
 		fn integrity_test() {
 			assert!(
 				!T::MinDelayPeriodBlocks::get().is_zero() &&
@@ -755,6 +803,11 @@ pub mod pallet {
 				"Minimum delay periods must be less or equal to `T::DefaultDelay`"
 			);
 		}
+
+		#[cfg(feature = "try-runtime")]
+		fn try_state(_n: BlockNumberFor<T>) -> Result<(), sp_runtime::TryRuntimeError> {
+			Self::do_try_state()
+		}
 	}
 
 	/// A reason for holding funds.
@@ -763,6 +816,77 @@ pub mod pallet {
 		/// Scheduled transfer amount.
 		#[codec(index = 0)]
 		ScheduledTransfer,
+	}
+
+	#[cfg(any(feature = "try-runtime", test))]
+	impl<T: Config> Pallet<T> {
+		/// Pending transfers, their sender index and the funds held for them must agree:
+		///
+		/// - every pending transfer is listed exactly once in its sender's index, and the index
+		///   lists nothing else;
+		/// - every pending transfer has an execution threshold once no migration is ongoing, and
+		///   nothing else has one;
+		/// - each sender's `ScheduledTransfer` hold equals the sum of its pending amounts, and no
+		///   other account carries that hold.
+		pub fn do_try_state() -> Result<(), sp_runtime::TryRuntimeError> {
+			use alloc::collections::{btree_map::BTreeMap, btree_set::BTreeSet};
+			use frame_support::traits::fungible::InspectHold;
+			use sp_runtime::{traits::CheckedAdd, DispatchError::Other};
+
+			let mut owed: BTreeMap<T::AccountId, BalanceOf<T>> = BTreeMap::new();
+			let mut pending_count: u64 = 0;
+			for (tx_id, pending) in PendingTransfers::<T>::iter() {
+				pending_count = pending_count.saturating_add(1);
+				ensure!(
+					PendingTransfersBySender::<T>::get(&pending.from).contains(&tx_id),
+					Other("pending transfer missing from its sender index")
+				);
+				ensure!(
+					T::MultiBlockMigrator::ongoing() || ExecutableFrom::<T>::contains_key(tx_id),
+					Other("pending transfer without an execution threshold")
+				);
+				let total = owed.entry(pending.from).or_default();
+				*total = total
+					.checked_add(&pending.amount)
+					.ok_or(Other("pending amounts of one sender overflow"))?;
+			}
+
+			let mut indexed_count: u64 = 0;
+			for (sender, ids) in PendingTransfersBySender::<T>::iter() {
+				let unique: BTreeSet<_> = ids.iter().collect();
+				ensure!(unique.len() == ids.len(), Other("duplicate id in sender index"));
+				for tx_id in ids.iter() {
+					indexed_count = indexed_count.saturating_add(1);
+					let pending = PendingTransfers::<T>::get(tx_id)
+						.ok_or(Other("sender index lists a transfer that is not pending"))?;
+					ensure!(
+						pending.from == sender,
+						Other("sender index lists another account's transfer")
+					);
+				}
+			}
+			ensure!(
+				indexed_count == pending_count,
+				Other("sender index and pending transfers differ in size")
+			);
+			ensure!(
+				ExecutableFrom::<T>::iter_keys()
+					.all(|tx_id| PendingTransfers::<T>::contains_key(tx_id)),
+				Other("execution threshold of a transfer that is not pending")
+			);
+
+			let reason = HoldReason::ScheduledTransfer.into();
+			for who in frame_system::Account::<T>::iter_keys() {
+				ensure!(
+					pallet_balances::Pallet::<T>::balance_on_hold(&reason, &who) ==
+						owed.remove(&who).unwrap_or_default(),
+					Other("scheduled-transfer hold does not match pending transfers")
+				);
+			}
+			ensure!(owed.is_empty(), Other("pending transfer without a hold on its sender"));
+
+			Ok(())
+		}
 	}
 
 	impl<T: Config> Pallet<T> {
@@ -817,6 +941,7 @@ pub mod pallet {
 
 			// Remove transfer from storage
 			PendingTransfers::<T>::remove(tx_id);
+			ExecutableFrom::<T>::remove(tx_id);
 
 			// Remove from sender's pending list
 			PendingTransfersBySender::<T>::mutate(&pending.from, |list| {
@@ -867,6 +992,44 @@ pub mod pallet {
 			Ok(task_name)
 		}
 
+		/// The number of blocks so far that could include a `cancel`.
+		pub fn cancellable_blocks() -> BlockNumberFor<T> {
+			T::BlockNumberProvider::current_block_number()
+				.saturating_sub(WithheldBlocks::<T>::get())
+		}
+
+		/// When a transfer scheduled now with `delay` is handed to the scheduler.
+		pub fn dispatch_time_for(
+			delay: &BlockNumberOrTimestampOf<T>,
+		) -> DispatchTime<BlockNumberFor<T>, T::Moment> {
+			match delay {
+				BlockNumberOrTimestamp::BlockNumber(blocks) => DispatchTime::At(
+					<T as pallet::Config>::BlockNumberProvider::current_block_number()
+						.saturating_add(*blocks),
+				),
+				BlockNumberOrTimestamp::Timestamp(millis) =>
+					DispatchTime::After(BlockNumberOrTimestamp::Timestamp(
+						T::TimeProvider::now().saturating_add(*millis),
+					)),
+			}
+		}
+
+		/// The dispatch times a transfer scheduled now with `delay` is tried at, in order:
+		/// the one from [`Self::dispatch_time_for`], then those of the
+		/// `MAX_SCHEDULE_RETRIES` agendas after it, which the transfer slides to while
+		/// every agenda before has no `LOWEST_PRIORITY` slot left.
+		///
+		/// Public so the runtime's transaction extension can ask the scheduler, before an
+		/// extrinsic is included, whether any agenda it could land in has room.
+		pub fn dispatch_times_for(
+			delay: &BlockNumberOrTimestampOf<T>,
+		) -> impl Iterator<Item = DispatchTime<BlockNumberFor<T>, T::Moment>> {
+			core::iter::successors(Some(Self::dispatch_time_for(delay)), |dispatch_time| {
+				Some(T::Scheduler::following_agenda(*dispatch_time))
+			})
+			.take(MAX_SCHEDULE_RETRIES as usize + 1)
+		}
+
 		/// Internal logic to schedule a transfer with a given delay.
 		fn do_schedule_transfer_inner(
 			from: T::AccountId,
@@ -895,18 +1058,7 @@ pub mod pallet {
 			log::debug!(target: "reversible-transfers", "Reversible transfer scheduled with delay: {delay:?}");
 			log::debug!(target: "reversible-transfers", "Reversible transfer tx_id: {tx_id:?}");
 
-			let dispatch_time = match delay {
-				BlockNumberOrTimestamp::BlockNumber(blocks) => DispatchTime::At(
-					<T as pallet::Config>::BlockNumberProvider::current_block_number()
-						.saturating_add(blocks),
-				),
-				BlockNumberOrTimestamp::Timestamp(millis) =>
-					DispatchTime::After(BlockNumberOrTimestamp::Timestamp(
-						T::TimeProvider::now().saturating_add(millis),
-					)),
-			};
 			log::debug!(target: "reversible-transfers", "Now time: {:?}", T::TimeProvider::now());
-			log::debug!(target: "reversible-transfers", "dispatch_time: {dispatch_time:?}");
 
 			let new_pending = PendingTransfer {
 				from: from.clone(),
@@ -920,6 +1072,14 @@ pub mod pallet {
 
 			// Store the pending transfer
 			PendingTransfers::<T>::insert(tx_id, new_pending);
+			let delay_blocks = match delay {
+				BlockNumberOrTimestamp::BlockNumber(blocks) => blocks,
+				BlockNumberOrTimestamp::Timestamp(_) => T::MinDelayPeriodBlocks::get(),
+			};
+			ExecutableFrom::<T>::insert(
+				tx_id,
+				Self::cancellable_blocks().saturating_add(delay_blocks),
+			);
 
 			// Add to sender's pending list
 			PendingTransfersBySender::<T>::try_mutate(&from, |list| {
@@ -934,17 +1094,30 @@ pub mod pallet {
 			// headroom above that priority, preventing user transfers from filling a
 			// block's agenda and censoring e.g. governance enactment scheduled at a
 			// deterministic block.
-			T::Scheduler::schedule_named(
-				schedule_id,
-				dispatch_time,
-				frame_support::traits::schedule::LOWEST_PRIORITY,
-				frame_support::dispatch::RawOrigin::Signed(Self::account_id()).into(),
-				bounded_call,
-			)
-			.map_err(|e| {
-				log::error!("Failed to schedule transaction: {e:?}");
-				Error::<T>::SchedulingFailed
-			})?;
+			//
+			// Those `LOWEST_PRIORITY` slots can themselves be filled in advance, so a
+			// transfer whose agenda is full slides to the first of the following
+			// `MAX_SCHEDULE_RETRIES` agendas that has room. Sliding only lengthens the
+			// delay, leaving the guardian more time to cancel, never less.
+			let dispatch_time = Self::dispatch_times_for(&delay)
+				.find_map(|dispatch_time| {
+					match T::Scheduler::schedule_named(
+						schedule_id,
+						dispatch_time,
+						frame_support::traits::schedule::LOWEST_PRIORITY,
+						frame_support::dispatch::RawOrigin::Signed(Self::account_id()).into(),
+						bounded_call.clone(),
+					) {
+						Err(DispatchError::Exhausted) => None,
+						outcome => Some(outcome.map(|_| dispatch_time)),
+					}
+				})
+				.unwrap_or(Err(DispatchError::Exhausted))
+				.map_err(|e| {
+					log::error!("Failed to schedule transaction: {e:?}");
+					Error::<T>::SchedulingFailed
+				})?;
+			log::debug!(target: "reversible-transfers", "dispatch_time: {dispatch_time:?}");
 
 			pallet_balances::Pallet::<T>::hold(
 				&HoldReason::ScheduledTransfer.into(),
@@ -1008,6 +1181,7 @@ pub mod pallet {
 
 			// Remove from storage
 			PendingTransfers::<T>::remove(tx_id);
+			ExecutableFrom::<T>::remove(tx_id);
 			PendingTransfersBySender::<T>::mutate(&pending.from, |list| {
 				list.retain(|id| *id != tx_id);
 			});

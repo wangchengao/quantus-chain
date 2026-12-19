@@ -20,10 +20,13 @@
 
 use crate::graph::{
 	BlockHash, ChainApi, ExtrinsicHash, ValidateTransactionPriority, ValidatedTransaction,
+	ValidatedTransactionFor,
 };
 use futures::prelude::*;
 use indexmap::IndexMap;
+use parking_lot::Mutex;
 use sc_utils::mpsc::{tracing_unbounded, TracingUnboundedReceiver, TracingUnboundedSender};
+use sp_blockchain::HashAndNumber;
 use sp_runtime::{
 	generic::BlockId, traits::SaturatedConversion, transaction_validity::TransactionValidityError,
 };
@@ -43,6 +46,10 @@ const LOG_TARGET: &str = "txpool::revalidation";
 
 type Pool<Api> = crate::graph::Pool<Api, ()>;
 
+/// The best block that the pool has finished maintaining, at which revalidation runs, or `None`
+/// while the pool is maintaining a block.
+type BestBlock<Api> = Arc<Mutex<Option<BlockHash<Api>>>>;
+
 /// Payload from queue to worker.
 struct WorkerPayload<Api: ChainApi> {
 	at: BlockHash<Api>,
@@ -55,59 +62,29 @@ struct WorkerPayload<Api: ChainApi> {
 struct RevalidationWorker<Api: ChainApi> {
 	api: Arc<Api>,
 	pool: Arc<Pool<Api>>,
-	best_block: BlockHash<Api>,
+	best_block: BestBlock<Api>,
 	block_ordered: BTreeMap<BlockHash<Api>, HashSet<ExtrinsicHash<Api>>>,
 	members: HashMap<ExtrinsicHash<Api>, BlockHash<Api>>,
 }
 
 impl<Api: ChainApi> Unpin for RevalidationWorker<Api> {}
 
-/// Revalidate batch of transaction.
-///
-/// Each transaction is validated  against chain, and invalid are
-/// removed from the `pool`, while valid are resubmitted.
-async fn batch_revalidate<Api: ChainApi>(
-	pool: Arc<Pool<Api>>,
-	api: Arc<Api>,
-	at: BlockHash<Api>,
+/// Validates the ready transactions of `batch` at `at`. Returns the hashes of those that are
+/// not valid there, and the others as validated there.
+async fn validate_batch<Api: ChainApi>(
+	pool: &Pool<Api>,
+	api: &Api,
+	at: &HashAndNumber<Api::Block>,
 	batch: impl IntoIterator<Item = ExtrinsicHash<Api>>,
-) {
-	// This conversion should work. Otherwise, for unknown block the revalidation shall be skipped,
-	// all the transactions will be kept in the validated pool, and can be scheduled for
-	// revalidation with the next request.
-	let block_number = match api.block_id_to_number(&BlockId::Hash(at)) {
-		Ok(Some(n)) => n,
-		Ok(None) => {
-			trace!(
-				target: LOG_TARGET,
-				?at,
-				"Revalidation skipped: could not get block number"
-			);
-			return;
-		},
-		Err(error) => {
-			trace!(
-				target: LOG_TARGET,
-				?at,
-				?error,
-				"Revalidation skipped."
-			);
-			return;
-		},
-	};
-
+	priority: ValidateTransactionPriority,
+) -> (Vec<ExtrinsicHash<Api>>, IndexMap<ExtrinsicHash<Api>, ValidatedTransactionFor<Api>>) {
 	let mut invalid_hashes = Vec::new();
 	let mut revalidated = IndexMap::new();
 
 	let validation_results = futures::future::join_all(batch.into_iter().filter_map(|ext_hash| {
 		pool.validated_pool().ready_by_hash(&ext_hash).map(|ext| {
-			api.validate_transaction(
-				at,
-				ext.source.clone().into(),
-				ext.data.clone(),
-				ValidateTransactionPriority::Submitted,
-			)
-			.map(move |validation_result| (validation_result, ext_hash, ext))
+			api.validate_transaction(at.hash, ext.source.clone().into(), ext.data.clone(), priority)
+				.map(move |validation_result| (validation_result, ext_hash, ext))
 		})
 	}))
 	.await;
@@ -137,7 +114,7 @@ async fn batch_revalidate<Api: ChainApi>(
 				revalidated.insert(
 					tx_hash,
 					ValidatedTransaction::valid_at(
-						block_number.saturated_into::<u64>(),
+						at.number.saturated_into::<u64>(),
 						tx_hash,
 						ext.source.clone(),
 						ext.data.clone(),
@@ -158,6 +135,65 @@ async fn batch_revalidate<Api: ChainApi>(
 		}
 	}
 
+	(invalid_hashes, revalidated)
+}
+
+/// Revalidate batch of transaction.
+///
+/// Each transaction is validated against `best_block`, and invalid are
+/// removed from the `pool`, while valid are resubmitted. The batch changes
+/// nothing if the pool maintains a block before it is done.
+async fn batch_revalidate<Api: ChainApi>(
+	pool: Arc<Pool<Api>>,
+	api: Arc<Api>,
+	best_block: &Mutex<Option<BlockHash<Api>>>,
+	batch: impl IntoIterator<Item = ExtrinsicHash<Api>>,
+) {
+	let Some(at) = *best_block.lock() else {
+		trace!(target: LOG_TARGET, "Revalidation skipped: pool is maintaining a block.");
+		return;
+	};
+
+	// This conversion should work. Otherwise, for unknown block the revalidation shall be skipped,
+	// all the transactions will be kept in the validated pool, and can be scheduled for
+	// revalidation with the next request.
+	let block_number = match api.block_id_to_number(&BlockId::Hash(at)) {
+		Ok(Some(n)) => n,
+		Ok(None) => {
+			trace!(
+				target: LOG_TARGET,
+				?at,
+				"Revalidation skipped: could not get block number"
+			);
+			return;
+		},
+		Err(error) => {
+			trace!(
+				target: LOG_TARGET,
+				?at,
+				?error,
+				"Revalidation skipped."
+			);
+			return;
+		},
+	};
+
+	let (invalid_hashes, revalidated) = validate_batch(
+		&pool,
+		&api,
+		&HashAndNumber { hash: at, number: block_number },
+		batch,
+		ValidateTransactionPriority::Submitted,
+	)
+	.await;
+
+	// Holding the lock keeps the pool from maintaining a block while the results are applied.
+	let best_block = best_block.lock();
+	if *best_block != Some(at) {
+		trace!(target: LOG_TARGET, ?at, "Revalidation dropped: pool maintained a block.");
+		return;
+	}
+
 	pool.validated_pool().remove_invalid(&invalid_hashes);
 	if revalidated.len() > 0 {
 		pool.resubmit(revalidated);
@@ -165,7 +201,7 @@ async fn batch_revalidate<Api: ChainApi>(
 }
 
 impl<Api: ChainApi> RevalidationWorker<Api> {
-	fn new(api: Arc<Api>, pool: Arc<Pool<Api>>, best_block: BlockHash<Api>) -> Self {
+	fn new(api: Arc<Api>, pool: Arc<Pool<Api>>, best_block: BestBlock<Api>) -> Self {
 		Self {
 			api,
 			pool,
@@ -270,7 +306,7 @@ impl<Api: ChainApi> RevalidationWorker<Api> {
 					let next_batch = this.prepare_batch();
 					let batch_len = next_batch.len();
 
-					batch_revalidate(this.pool.clone(), this.api.clone(), this.best_block, next_batch).await;
+					batch_revalidate(this.pool.clone(), this.api.clone(), &this.best_block, next_batch).await;
 
 					if batch_len > 0 || this.len() > 0 {
 						trace!(
@@ -286,13 +322,13 @@ impl<Api: ChainApi> RevalidationWorker<Api> {
 				workload = from_queue.next() => {
 					match workload {
 						Some(worker_payload) => {
-							this.best_block = worker_payload.at;
+							let at = worker_payload.at;
 							this.push(worker_payload);
 
 							if this.members.len() > 0 {
 								trace!(
 									target: LOG_TARGET,
-									at = ?this.best_block,
+									?at,
 									transactions = ?this.members,
 									"Updated revalidation queue."
 								);
@@ -316,6 +352,7 @@ impl<Api: ChainApi> RevalidationWorker<Api> {
 pub struct RevalidationQueue<Api: ChainApi> {
 	pool: Arc<Pool<Api>>,
 	api: Arc<Api>,
+	best_block: BestBlock<Api>,
 	background: Option<TracingUnboundedSender<WorkerPayload<Api>>>,
 }
 
@@ -325,7 +362,7 @@ where
 {
 	/// New revalidation queue without background worker.
 	pub fn new(api: Arc<Api>, pool: Arc<Pool<Api>>) -> Self {
-		Self { api, pool, background: None }
+		Self { api, pool, best_block: Default::default(), background: None }
 	}
 
 	/// New revalidation queue with background worker.
@@ -337,9 +374,10 @@ where
 	) -> (Self, Pin<Box<dyn Future<Output = ()> + Send>>) {
 		let (to_worker, from_queue) = tracing_unbounded("mpsc_revalidation_queue", 100_000);
 
-		let worker = RevalidationWorker::new(api.clone(), pool.clone(), best_block);
+		let best_block = Arc::new(Mutex::new(Some(best_block)));
+		let worker = RevalidationWorker::new(api.clone(), pool.clone(), best_block.clone());
 
-		let queue = Self { api, pool, background: Some(to_worker) };
+		let queue = Self { api, pool, best_block, background: Some(to_worker) };
 
 		(queue, worker.run(from_queue, interval).boxed())
 	}
@@ -353,7 +391,33 @@ where
 		Self::new_with_interval(api, pool, BACKGROUND_REVALIDATION_INTERVAL, best_block)
 	}
 
-	/// Queue some transaction for later revalidation.
+	/// Stops revalidation, and drops the results of a batch that is being validated, until
+	/// [`Self::revalidate_later`] resumes it. The pool calls this before it maintains a block.
+	pub fn suspend(&self) {
+		*self.best_block.lock() = None;
+	}
+
+	/// Revalidates the ready transactions at `at`, a block that the pool reached without pruning
+	/// the blocks before it. One of those blocks may include a transaction that is not valid at
+	/// `at`, so the pool drops such a transaction instead of reporting it as invalid, and does
+	/// not ban it.
+	pub async fn revalidate_unpruned(&self, at: &HashAndNumber<Api::Block>) {
+		let validated_pool = self.pool.validated_pool();
+		let ready = validated_pool.ready().map(|tx| tx.hash).collect::<Vec<_>>();
+		// The pool is not ready for block authoring before this ends.
+		let priority = ValidateTransactionPriority::Maintained;
+		let (outdated, revalidated) =
+			validate_batch(&self.pool, &self.api, at, ready, priority).await;
+
+		// Resubmitted first, a transaction keeps no dependency on one that a block has included.
+		self.pool.resubmit(revalidated);
+		validated_pool.remove_subtree(&outdated, false, |event_dispatcher, tx_hash| {
+			event_dispatcher.dropped(&tx_hash)
+		});
+	}
+
+	/// Queue some transaction for later revalidation at `at`, the block that the pool has
+	/// finished maintaining.
 	///
 	/// If queue configured with background worker, this will return immediately.
 	/// If queue configured without background worker, this will resolve after
@@ -371,6 +435,8 @@ where
 			);
 		}
 
+		*self.best_block.lock() = Some(at);
+
 		if let Some(ref to_worker) = self.background {
 			if let Err(error) = to_worker.unbounded_send(WorkerPayload { at, transactions }) {
 				warn!(
@@ -386,7 +452,7 @@ where
 			);
 			let pool = self.pool.clone();
 			let api = self.api.clone();
-			batch_revalidate(pool, api, at, transactions).await
+			batch_revalidate(pool, api, &self.best_block, transactions).await
 		}
 	}
 }

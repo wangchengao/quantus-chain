@@ -59,9 +59,11 @@ pub trait WeightInfo {
 
 /// Non-tree storage ops of `execute_transfer` from the benchmark: `PendingTransfers`,
 /// `Balances::Holds`, `PendingTransfersBySender`, `System::Account` and
-/// `Wormhole::TransferCount`, each r:1 w:1.
-const EXECUTE_TRANSFER_BASE_READS: u64 = 5;
-const EXECUTE_TRANSFER_BASE_WRITES: u64 = 5;
+/// `Wormhole::TransferCount`, each r:1 w:1. On top of those, the `ExecutableFrom` removal
+/// and the reads of [`crate::ExecutionTooEarly`], which the scheduler consults before it
+/// dispatches the call: the migration cursor, `ExecutableFrom` and `WithheldBlocks`.
+const EXECUTE_TRANSFER_BASE_READS: u64 = 5 + 3;
+const EXECUTE_TRANSFER_BASE_WRITES: u64 = 5 + 1;
 
 /// `execute_transfer`'s weight: the benchmarked base (compute + non-tree storage)
 /// plus the ZK-tree leaf append performed by the wormhole proof recorder, priced at
@@ -82,6 +84,17 @@ fn execute_transfer_weight(
 		))
 		.saturating_add(db.reads(EXECUTE_TRANSFER_BASE_READS.saturating_add(tree_reads)))
 		.saturating_add(db.writes(EXECUTE_TRANSFER_BASE_WRITES.saturating_add(tree_writes)))
+}
+
+/// What `schedule_transfer` costs on top of its benchmark, which schedules into an empty
+/// agenda, when it slides past [`crate::MAX_SCHEDULE_RETRIES`] full ones: each is one more
+/// `Scheduler::Agenda` read (proof `added: 12493`) and a decode of its tasks, priced at
+/// the per-task slope of `pallet_scheduler`'s `schedule` benchmark for all
+/// `MaxScheduledPerBlock` (50) tasks.
+fn schedule_retries_weight(db: RuntimeDbWeight) -> Weight {
+	Weight::from_parts(16_000_000, 12493)
+		.saturating_add(db.reads(1))
+		.saturating_mul(crate::MAX_SCHEDULE_RETRIES.into())
 }
 
 /// Weights for `pallet_reversible_transfers` using the Substrate node and recommended hardware.
@@ -120,14 +133,19 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 	/// Proof: `Balances::Holds` (`max_values`: None, `max_size`: Some(85), added: 2560, mode: `MaxEncodedLen`)
 	/// Storage: `ReversibleTransfers::PendingTransfers` (r:0 w:1)
 	/// Proof: `ReversibleTransfers::PendingTransfers` (`max_values`: None, `max_size`: Some(165), added: 2640, mode: `MaxEncodedLen`)
+	/// Storage: `ReversibleTransfers::WithheldBlocks` (r:1 w:0)
+	/// Proof: `ReversibleTransfers::WithheldBlocks` (`max_values`: Some(1), `max_size`: Some(4), added: 499, mode: `MaxEncodedLen`)
+	/// Storage: `ReversibleTransfers::ExecutableFrom` (r:0 w:1)
+	/// Proof: `ReversibleTransfers::ExecutableFrom` (`max_values`: None, `max_size`: Some(52), added: 2527, mode: `MaxEncodedLen`)
 	fn schedule_transfer() -> Weight {
 		// Proof Size summary in bytes:
 		//  Measured:  `272`
 		//  Estimated: `13483`
 		// Minimum execution time: 52_000_000 picoseconds.
 		Weight::from_parts(53_000_000, 13483)
-			.saturating_add(T::DbWeight::get().reads(7_u64))
-			.saturating_add(T::DbWeight::get().writes(6_u64))
+			.saturating_add(T::DbWeight::get().reads(8_u64))
+			.saturating_add(T::DbWeight::get().writes(7_u64))
+			.saturating_add(schedule_retries_weight(T::DbWeight::get()))
 	}
 	/// Storage: `ReversibleTransfers::PendingTransfers` (r:1 w:1)
 	/// Proof: `ReversibleTransfers::PendingTransfers` (`max_values`: None, `max_size`: Some(165), added: 2640, mode: `MaxEncodedLen`)
@@ -143,6 +161,8 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 	/// Proof: `Scheduler::Agenda` (`max_values`: None, `max_size`: Some(10018), added: 12493, mode: `MaxEncodedLen`)
 	/// Storage: `Scheduler::Retries` (r:0 w:1)
 	/// Proof: `Scheduler::Retries` (`max_values`: None, `max_size`: Some(40), added: 2515, mode: `MaxEncodedLen`)
+	/// Storage: `ReversibleTransfers::ExecutableFrom` (r:0 w:1)
+	/// Proof: `ReversibleTransfers::ExecutableFrom` (`max_values`: None, `max_size`: Some(52), added: 2527, mode: `MaxEncodedLen`)
 	fn cancel() -> Weight {
 		// Proof Size summary in bytes:
 		//  Measured:  `813`
@@ -150,7 +170,7 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 		// Minimum execution time: 69_000_000 picoseconds.
 		Weight::from_parts(70_000_000, 13483)
 			.saturating_add(T::DbWeight::get().reads(6_u64))
-			.saturating_add(T::DbWeight::get().writes(7_u64))
+			.saturating_add(T::DbWeight::get().writes(8_u64))
 	}
 	/// Storage: `ReversibleTransfers::PendingTransfers` (r:1 w:1)
 	/// Proof: `ReversibleTransfers::PendingTransfers` (`max_values`: None, `max_size`: Some(165), added: 2640, mode: `MaxEncodedLen`)
@@ -170,6 +190,12 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 	/// Proof: `ZkTree::Leaves` (`max_values`: None, `max_size`: Some(68), added: 2543, mode: `MaxEncodedLen`)
 	/// Storage: `ZkTree::Root` (r:0 w:1)
 	/// Proof: `ZkTree::Root` (`max_values`: Some(1), `max_size`: Some(32), added: 527, mode: `MaxEncodedLen`)
+	/// Storage: `MultiBlockMigrations::Cursor` (r:1 w:0)
+	/// Proof: `MultiBlockMigrations::Cursor` (`max_values`: Some(1), `max_size`: Some(65550), added: 66045, mode: `MaxEncodedLen`)
+	/// Storage: `ReversibleTransfers::WithheldBlocks` (r:1 w:0)
+	/// Proof: `ReversibleTransfers::WithheldBlocks` (`max_values`: Some(1), `max_size`: Some(4), added: 499, mode: `MaxEncodedLen`)
+	/// Storage: `ReversibleTransfers::ExecutableFrom` (r:1 w:1)
+	/// Proof: `ReversibleTransfers::ExecutableFrom` (`max_values`: None, `max_size`: Some(52), added: 2527, mode: `MaxEncodedLen`)
 	fn execute_transfer() -> Weight {
 		// Proof Size summary in bytes:
 		//  Measured:  `638`
@@ -196,6 +222,8 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 	/// Proof: `Scheduler::Agenda` (`max_values`: None, `max_size`: Some(10018), added: 12493, mode: `MaxEncodedLen`)
 	/// Storage: `Scheduler::Retries` (r:0 w:16)
 	/// Proof: `Scheduler::Retries` (`max_values`: None, `max_size`: Some(40), added: 2515, mode: `MaxEncodedLen`)
+	/// Storage: `ReversibleTransfers::ExecutableFrom` (r:0 w:16)
+	/// Proof: `ReversibleTransfers::ExecutableFrom` (`max_values`: None, `max_size`: Some(52), added: 2527, mode: `MaxEncodedLen`)
 	/// The range of component `n` is `[0, 16]`.
 	fn recover_funds(n: u32, ) -> Weight {
 		// Proof Size summary in bytes:
@@ -208,7 +236,7 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 			.saturating_add(T::DbWeight::get().reads(4_u64))
 			.saturating_add(T::DbWeight::get().reads((3_u64).saturating_mul(n.into())))
 			.saturating_add(T::DbWeight::get().writes(3_u64))
-			.saturating_add(T::DbWeight::get().writes((4_u64).saturating_mul(n.into())))
+			.saturating_add(T::DbWeight::get().writes((5_u64).saturating_mul(n.into())))
 			.saturating_add(Weight::from_parts(0, 12493).saturating_mul(n.into()))
 	}
 }
@@ -244,14 +272,19 @@ impl WeightInfo for () {
 	/// Proof: `Balances::Holds` (`max_values`: None, `max_size`: Some(85), added: 2560, mode: `MaxEncodedLen`)
 	/// Storage: `ReversibleTransfers::PendingTransfers` (r:0 w:1)
 	/// Proof: `ReversibleTransfers::PendingTransfers` (`max_values`: None, `max_size`: Some(165), added: 2640, mode: `MaxEncodedLen`)
+	/// Storage: `ReversibleTransfers::WithheldBlocks` (r:1 w:0)
+	/// Proof: `ReversibleTransfers::WithheldBlocks` (`max_values`: Some(1), `max_size`: Some(4), added: 499, mode: `MaxEncodedLen`)
+	/// Storage: `ReversibleTransfers::ExecutableFrom` (r:0 w:1)
+	/// Proof: `ReversibleTransfers::ExecutableFrom` (`max_values`: None, `max_size`: Some(52), added: 2527, mode: `MaxEncodedLen`)
 	fn schedule_transfer() -> Weight {
 		// Proof Size summary in bytes:
 		//  Measured:  `272`
 		//  Estimated: `13483`
 		// Minimum execution time: 52_000_000 picoseconds.
 		Weight::from_parts(53_000_000, 13483)
-			.saturating_add(RocksDbWeight::get().reads(7_u64))
-			.saturating_add(RocksDbWeight::get().writes(6_u64))
+			.saturating_add(RocksDbWeight::get().reads(8_u64))
+			.saturating_add(RocksDbWeight::get().writes(7_u64))
+			.saturating_add(schedule_retries_weight(RocksDbWeight::get()))
 	}
 	/// Storage: `ReversibleTransfers::PendingTransfers` (r:1 w:1)
 	/// Proof: `ReversibleTransfers::PendingTransfers` (`max_values`: None, `max_size`: Some(165), added: 2640, mode: `MaxEncodedLen`)
@@ -267,6 +300,8 @@ impl WeightInfo for () {
 	/// Proof: `Scheduler::Agenda` (`max_values`: None, `max_size`: Some(10018), added: 12493, mode: `MaxEncodedLen`)
 	/// Storage: `Scheduler::Retries` (r:0 w:1)
 	/// Proof: `Scheduler::Retries` (`max_values`: None, `max_size`: Some(40), added: 2515, mode: `MaxEncodedLen`)
+	/// Storage: `ReversibleTransfers::ExecutableFrom` (r:0 w:1)
+	/// Proof: `ReversibleTransfers::ExecutableFrom` (`max_values`: None, `max_size`: Some(52), added: 2527, mode: `MaxEncodedLen`)
 	fn cancel() -> Weight {
 		// Proof Size summary in bytes:
 		//  Measured:  `813`
@@ -274,7 +309,7 @@ impl WeightInfo for () {
 		// Minimum execution time: 69_000_000 picoseconds.
 		Weight::from_parts(70_000_000, 13483)
 			.saturating_add(RocksDbWeight::get().reads(6_u64))
-			.saturating_add(RocksDbWeight::get().writes(7_u64))
+			.saturating_add(RocksDbWeight::get().writes(8_u64))
 	}
 	/// Storage: `ReversibleTransfers::PendingTransfers` (r:1 w:1)
 	/// Proof: `ReversibleTransfers::PendingTransfers` (`max_values`: None, `max_size`: Some(165), added: 2640, mode: `MaxEncodedLen`)
@@ -299,6 +334,12 @@ impl WeightInfo for () {
 	/// (Storage table from the benchmark, generated against the per-insert path
 	/// update.) Tree component priced at the flat marginal per-insert share via
 	/// [`pallet_zk_tree::INSERT_LEAF_DB_OPS`].
+	/// Storage: `MultiBlockMigrations::Cursor` (r:1 w:0)
+	/// Proof: `MultiBlockMigrations::Cursor` (`max_values`: Some(1), `max_size`: Some(65550), added: 66045, mode: `MaxEncodedLen`)
+	/// Storage: `ReversibleTransfers::WithheldBlocks` (r:1 w:0)
+	/// Proof: `ReversibleTransfers::WithheldBlocks` (`max_values`: Some(1), `max_size`: Some(4), added: 499, mode: `MaxEncodedLen`)
+	/// Storage: `ReversibleTransfers::ExecutableFrom` (r:1 w:1)
+	/// Proof: `ReversibleTransfers::ExecutableFrom` (`max_values`: None, `max_size`: Some(52), added: 2527, mode: `MaxEncodedLen`)
 	fn execute_transfer() -> Weight {
 		// Proof Size summary in bytes:
 		//  Measured:  `638`
@@ -325,6 +366,8 @@ impl WeightInfo for () {
 	/// Proof: `Scheduler::Agenda` (`max_values`: None, `max_size`: Some(10018), added: 12493, mode: `MaxEncodedLen`)
 	/// Storage: `Scheduler::Retries` (r:0 w:16)
 	/// Proof: `Scheduler::Retries` (`max_values`: None, `max_size`: Some(40), added: 2515, mode: `MaxEncodedLen`)
+	/// Storage: `ReversibleTransfers::ExecutableFrom` (r:0 w:16)
+	/// Proof: `ReversibleTransfers::ExecutableFrom` (`max_values`: None, `max_size`: Some(52), added: 2527, mode: `MaxEncodedLen`)
 	/// The range of component `n` is `[0, 16]`.
 	fn recover_funds(n: u32, ) -> Weight {
 		// Proof Size summary in bytes:
@@ -337,7 +380,7 @@ impl WeightInfo for () {
 			.saturating_add(RocksDbWeight::get().reads(4_u64))
 			.saturating_add(RocksDbWeight::get().reads((3_u64).saturating_mul(n.into())))
 			.saturating_add(RocksDbWeight::get().writes(3_u64))
-			.saturating_add(RocksDbWeight::get().writes((4_u64).saturating_mul(n.into())))
+			.saturating_add(RocksDbWeight::get().writes((5_u64).saturating_mul(n.into())))
 			.saturating_add(Weight::from_parts(0, 12493).saturating_mul(n.into()))
 	}
 }

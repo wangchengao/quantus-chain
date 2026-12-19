@@ -62,8 +62,7 @@ use sc_network_sync::{
 		polkadot::{PolkadotSyncingStrategy, PolkadotSyncingStrategyConfig},
 		SyncingStrategy,
 	},
-	warp_request_handler::RequestHandler as WarpSyncRequestHandler,
-	SyncingService, WarpSyncConfig,
+	SyncingService,
 };
 use sc_rpc::{
 	author::AuthorApiServer,
@@ -607,8 +606,10 @@ where
 		.transpose()?;
 
 	let gen_rpc_module = || {
+		// Tasks that an RPC module spawns while it is built belong on the RPC runtime as well.
+		let _rpc_runtime = config.rpc.tokio_handle.enter();
 		gen_rpc_module(GenRpcModuleParams {
-			spawn_handle: task_manager.spawn_handle(),
+			spawn_handle: task_manager.spawn_handle().on_runtime(config.rpc.tokio_handle.clone()),
 			client: client.clone(),
 			transaction_pool: transaction_pool.clone(),
 			keystore: keystore.clone(),
@@ -628,7 +629,6 @@ where
 	let rpc_server_handle = start_rpc_servers(
 		&config.rpc,
 		config.prometheus_registry(),
-		&config.tokio_handle,
 		gen_rpc_module,
 		rpc_id_provider,
 	)?;
@@ -757,7 +757,8 @@ where
 
 /// Parameters for [`gen_rpc_module`].
 pub struct GenRpcModuleParams<'a, TBl: BlockT, TBackend, TCl, TRpc, TExPool> {
-	/// The handle to spawn tasks.
+	/// The handle to spawn the tasks of the RPC modules. It should spawn on the runtime that
+	/// serves RPC, see [`SpawnTaskHandle::on_runtime`].
 	pub spawn_handle: SpawnTaskHandle,
 	/// Access to the client.
 	pub client: Arc<TCl>,
@@ -837,7 +838,7 @@ where
 	};
 
 	let mut rpc_api = RpcModule::new(());
-	let task_executor = Arc::new(spawn_handle);
+	let task_executor = Arc::new(crate::rpc_pool::CallerSpawner(spawn_handle));
 
 	let (chain, state, child_state) = {
 		let chain = sc_rpc::chain::new_full(client.clone(), task_executor.clone()).into_rpc();
@@ -851,9 +852,28 @@ where
 
 	const MAX_TRANSACTION_PER_CONNECTION: usize = 16;
 
+	// Admit bare (unsigned) RPC submissions to one validation budget across all public submission
+	// entry points (`transaction_v1_broadcast`, `transactionWatch_v1_submitAndWatch`,
+	// `author_submitExtrinsic`, `author_submitAndWatchExtrinsic`), without affecting signed
+	// traffic or P2P gossip. The handlers spawn through `task_executor`, which is how the pool
+	// knows the caller of a submission and charges its allowance.
+	let rpc_transaction_pool = Arc::new(crate::rpc_pool::RpcTransactionPool::new(
+		transaction_pool,
+		Arc::new(
+			sc_transaction_pool::ValidationBudget::new(
+				crate::rpc_pool::DEFAULT_UNSIGNED_RPC_BURST,
+				crate::rpc_pool::DEFAULT_UNSIGNED_RPC_REFILL_INTERVAL,
+			)
+			.with_caller_allowance(
+				crate::rpc_pool::DEFAULT_UNSIGNED_RPC_BURST_PER_CALLER,
+				crate::rpc_pool::DEFAULT_UNSIGNED_RPC_REFILL_INTERVAL_PER_CALLER,
+			),
+		),
+	));
+
 	let transaction_broadcast_rpc_v2 = sc_rpc_spec_v2::transaction::TransactionBroadcast::new(
 		client.clone(),
-		transaction_pool.clone(),
+		rpc_transaction_pool.clone(),
 		task_executor.clone(),
 		MAX_TRANSACTION_PER_CONNECTION,
 	)
@@ -861,7 +881,7 @@ where
 
 	let transaction_v2 = sc_rpc_spec_v2::transaction::Transaction::new(
 		client.clone(),
-		transaction_pool.clone(),
+		rpc_transaction_pool.clone(),
 		task_executor.clone(),
 		metrics,
 	)
@@ -906,13 +926,15 @@ where
 	)
 	.into_rpc();
 
-	let author = sc_rpc::author::Author::new(
+	let mut author = sc_rpc::author::Author::new(
 		client.clone(),
-		transaction_pool,
+		rpc_transaction_pool.clone(),
 		keystore,
 		task_executor.clone(),
 	)
 	.into_rpc();
+	crate::rpc_pool::bound_pending_extrinsics(&mut author, rpc_transaction_pool)
+		.map_err(|e| Error::Application(e.into()))?;
 
 	let system = sc_rpc::system::System::new(system_info, system_rpc_tx).into_rpc();
 
@@ -938,8 +960,9 @@ where
 	rpc_api.merge(child_state).map_err(|e| Error::Application(e.into()))?;
 	// sc-rpc 50's `state_call` has no `Extensions` and cannot apply
 	// `check_if_safe`. Drop it so the node's extra RPCs can register a
-	// replacement that windows `ZkTreeApi_get_merkle_proof` before the
-	// executor loads historical state.
+	// replacement that windows `ZkTreeApi_get_merkle_proof` and restricts
+	// untrusted callers to an allowlist of cheap runtime APIs before the
+	// executor loads state.
 	rpc_api.remove_method("state_call");
 	rpc_api.remove_method("state_callAt");
 	// The RPC-v2 archive module (merged above whenever the node is an archive
@@ -948,10 +971,16 @@ where
 	// `Extensions`. Drop it too; the node re-registers a gated,
 	// wire-compatible replacement.
 	rpc_api.remove_method("archive_v1_call");
+	// sc-rpc 50's `state_getKeys` and `state_subscribeStorage` hold an answer of
+	// unbounded size in memory. Drop them too; the node re-registers bounded
+	// replacements.
+	rpc_api.remove_method("state_getKeys");
+	rpc_api.remove_method("state_subscribeStorage");
+	rpc_api.remove_method("state_unsubscribeStorage");
 	// Additional [`RpcModule`]s defined in the node to fit the specific blockchain
 	let extra_rpcs = rpc_builder(task_executor.clone())?;
 	rpc_api.merge(extra_rpcs).map_err(|e| Error::Application(e.into()))?;
-	for method in ["state_call", "archive_v1_call"] {
+	for method in ["state_call", "archive_v1_call", "state_getKeys", "state_subscribeStorage"] {
 		if !rpc_api.method_names().any(|n| n == method) {
 			return Err(Error::Application(
 				format!(
@@ -988,8 +1017,6 @@ where
 	pub block_announce_validator_builder: Option<
 		Box<dyn FnOnce(Arc<Client>) -> Box<dyn BlockAnnounceValidator<Block> + Send> + Send>,
 	>,
-	/// Optional warp sync config.
-	pub warp_sync_config: Option<WarpSyncConfig<Block>>,
 	/// User specified block relay params. If not specified, the default
 	/// block request handler will be used.
 	pub block_relay: Option<BlockRelayParams<Block, Net>>,
@@ -1032,7 +1059,6 @@ where
 		spawn_handle,
 		import_queue,
 		block_announce_validator_builder,
-		warp_sync_config,
 		block_relay,
 		metrics,
 	} = params;
@@ -1076,7 +1102,6 @@ where
 		protocol_id.clone(),
 		fork_id,
 		&mut net_config,
-		warp_sync_config,
 		block_downloader,
 		client.clone(),
 		&spawn_handle,
@@ -1334,8 +1359,6 @@ where
 	pub block_announce_validator: Box<dyn BlockAnnounceValidator<Block> + Send>,
 	/// Handle to communicate with `NetworkService`.
 	pub network_service_handle: NetworkServiceHandle,
-	/// Warp sync configuration (when used).
-	pub warp_sync_config: Option<WarpSyncConfig<Block>>,
 	/// A shared client returned by `new_full_parts`.
 	pub client: Arc<Client>,
 	/// Blocks import queue API.
@@ -1373,7 +1396,6 @@ where
 		net_config,
 		block_announce_validator,
 		network_service_handle,
-		warp_sync_config,
 		client,
 		import_queue_service,
 		num_peers_hint,
@@ -1395,7 +1417,6 @@ where
 		protocol_id.clone(),
 		fork_id,
 		net_config,
-		warp_sync_config,
 		block_downloader,
 		client.clone(),
 		spawn_handle,
@@ -1462,7 +1483,6 @@ pub fn build_polkadot_syncing_strategy<Block, Client, Net>(
 	protocol_id: ProtocolId,
 	fork_id: Option<&str>,
 	net_config: &mut FullNetworkConfiguration<Block, <Block as BlockT>::Hash, Net>,
-	warp_sync_config: Option<WarpSyncConfig<Block>>,
 	block_downloader: Arc<dyn BlockDownloader<Block>>,
 	client: Arc<Client>,
 	spawn_handle: &SpawnTaskHandle,
@@ -1479,20 +1499,15 @@ where
 		+ 'static,
 	Net: NetworkBackend<Block, <Block as BlockT>::Hash>,
 {
-	if warp_sync_config.is_none() && net_config.network_config.sync_mode.is_warp() {
-		return Err("Warp sync enabled, but no warp sync provider configured.".into());
+	if net_config.network_config.sync_mode.is_warp() {
+		return Err("Warp sync is not supported.".into());
 	}
 
-	if client.requires_full_sync() {
-		match net_config.network_config.sync_mode {
-			SyncMode::LightState { .. } =>
-				return Err("Fast sync doesn't work for archive nodes".into()),
-			SyncMode::Warp => return Err("Warp sync doesn't work for archive nodes".into()),
-			SyncMode::Full => {},
-		}
+	if client.requires_full_sync() &&
+		matches!(net_config.network_config.sync_mode, SyncMode::LightState { .. })
+	{
+		return Err("Fast sync doesn't work for archive nodes".into());
 	}
-
-	let genesis_hash = client.info().genesis_hash;
 
 	let (state_request_protocol_config, state_request_protocol_name) = {
 		let num_peer_hint = net_config.network_config.default_peers_set_num_full as usize +
@@ -1507,39 +1522,13 @@ where
 	};
 	net_config.add_request_response_protocol(state_request_protocol_config);
 
-	let (warp_sync_protocol_config, warp_sync_protocol_name) = match warp_sync_config.as_ref() {
-		Some(WarpSyncConfig::WithProvider(warp_with_provider)) => {
-			// Allow both outgoing and incoming requests.
-			let (handler, protocol_config) = WarpSyncRequestHandler::new::<_, Net>(
-				protocol_id,
-				genesis_hash,
-				fork_id,
-				warp_with_provider.clone(),
-			);
-			let config_name = protocol_config.protocol_name().clone();
-
-			spawn_handle.spawn("warp-sync-request-handler", Some("networking"), handler.run());
-			(Some(protocol_config), Some(config_name))
-		},
-		_ => (None, None),
-	};
-	if let Some(config) = warp_sync_protocol_config {
-		net_config.add_request_response_protocol(config);
-	}
-
 	let syncing_config = PolkadotSyncingStrategyConfig {
 		mode: net_config.network_config.sync_mode,
 		max_parallel_downloads: net_config.network_config.max_parallel_downloads,
 		max_blocks_per_request: net_config.network_config.max_blocks_per_request,
-		min_peers_to_start_warp_sync: net_config.network_config.min_peers_to_start_warp_sync,
 		metrics_registry: metrics_registry.cloned(),
 		state_request_protocol_name,
 		block_downloader,
 	};
-	Ok(Box::new(PolkadotSyncingStrategy::new(
-		syncing_config,
-		client,
-		warp_sync_config,
-		warp_sync_protocol_name,
-	)?))
+	Ok(Box::new(PolkadotSyncingStrategy::new(syncing_config, client)?))
 }

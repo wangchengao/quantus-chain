@@ -18,18 +18,17 @@
 // FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 // DEALINGS IN THE SOFTWARE.
 
+use super::early_request::{Capability, EarlyRequest};
 use crate::{
 	config::Role,
-	crypto::{
-		dilithium::Keypair,
-		noise::{self, NoiseSocket},
-	},
+	crypto::noise::{self, AuthenticKeypair, NoiseSocket},
 	error::{Error, NegotiationError, SubstreamError},
 	multistream_select::{dialer_select_proto, listener_select_proto, Negotiated, Version},
 	protocol::{Direction, Permit, ProtocolCommand, ProtocolSet, SubstreamKeepAlive},
 	substream,
 	transport::{
 		common::listener::{AddressType, DnsType},
+		opening_timeout,
 		tcp::substream::Substream,
 		Endpoint,
 	},
@@ -73,6 +72,9 @@ pub struct NegotiatedSubstream {
 
 	/// Protocol name.
 	protocol: ProtocolName,
+
+	/// True only after the peer confirmed the protocol carrying the first frame.
+	request_sent: bool,
 
 	/// Yamux substream.
 	io: crate::yamux::Stream,
@@ -180,6 +182,9 @@ pub struct TcpConnection {
 	// Bandwidth sink.
 	bandwidth_sink: BandwidthSink,
 
+	/// Negotiated capabilities are scoped to this TCP connection, not to a peer ID.
+	early_requests: HashMap<ProtocolName, Capability>,
+
 	/// Pending substreams.
 	pending_substreams:
 		FuturesUnordered<BoxFuture<'static, Result<NegotiatedSubstream, ConnectionError>>>,
@@ -213,6 +218,7 @@ impl TcpConnection {
 			endpoint,
 			bandwidth_sink,
 			next_substream_id,
+			early_requests: HashMap::new(),
 			pending_substreams: FuturesUnordered::new(),
 			substream_open_timeout,
 		}
@@ -222,7 +228,7 @@ impl TcpConnection {
 	// TODO: https://github.com/paritytech/litep2p/issues/347 this function can be removed
 	pub(super) async fn open_connection(
 		connection_id: ConnectionId,
-		keypair: Keypair,
+		authentic_keypair: Arc<AuthenticKeypair>,
 		stream: TcpStream,
 		address: AddressType,
 		peer: Option<PeerId>,
@@ -244,7 +250,7 @@ impl TcpConnection {
 				stream,
 				peer,
 				connection_id,
-				keypair,
+				authentic_keypair,
 				Role::Dialer,
 				address,
 				yamux_config,
@@ -273,9 +279,26 @@ impl TcpConnection {
 		protocol: ProtocolName,
 		fallback_names: Vec<ProtocolName>,
 		open_timeout: Duration,
+		early: Option<EarlyRequest>,
 	) -> Result<NegotiatedSubstream, SubstreamError> {
 		tracing::debug!(target: LOG_TARGET, ?protocol, ?substream_id, "open substream");
 
+		if let Some(request) = &early {
+			if let Some(io) = request.try_send(&mut control, &protocol, open_timeout).await {
+				return Ok(NegotiatedSubstream {
+					io,
+					request_sent: true,
+					substream_id,
+					direction: Direction::Outbound(substream_id),
+					protocol,
+					permit,
+					keep_alive,
+				});
+			}
+		}
+
+		// Cold connection, ineligible request, or unsuccessful early negotiation.
+		// Always use a fresh substream and the complete original protocol list.
 		let stream = match control.open_stream().await {
 			Ok(stream) => {
 				tracing::trace!(target: LOG_TARGET, ?substream_id, "substream opened");
@@ -298,11 +321,16 @@ impl TcpConnection {
 			.chain(fallback_names.iter().map(|protocol| &**protocol))
 			.collect();
 
-		let (io, protocol) =
+		let (io, selected) =
 			Self::negotiate_protocol(stream, &Role::Dialer, protocols, open_timeout).await?;
+		if let Some(request) = early {
+			request.capability.observe(selected == protocol);
+		}
+		let protocol = selected;
 
 		Ok(NegotiatedSubstream {
 			io: io.inner(),
+			request_sent: false,
 			substream_id,
 			direction: Direction::Outbound(substream_id),
 			protocol,
@@ -315,7 +343,7 @@ impl TcpConnection {
 	pub(super) async fn accept_connection(
 		stream: TcpStream,
 		connection_id: ConnectionId,
-		keypair: Keypair,
+		authentic_keypair: Arc<AuthenticKeypair>,
 		address: SocketAddr,
 		yamux_config: crate::yamux::Config,
 		max_read_ahead_factor: usize,
@@ -330,7 +358,7 @@ impl TcpConnection {
 				stream,
 				None,
 				connection_id,
-				keypair,
+				authentic_keypair,
 				Role::Listener,
 				AddressType::Socket(address),
 				yamux_config,
@@ -374,6 +402,7 @@ impl TcpConnection {
 
 		Ok(NegotiatedSubstream {
 			io: io.inner(),
+			request_sent: false,
 			substream_id,
 			direction: Direction::Inbound,
 			protocol,
@@ -414,7 +443,7 @@ impl TcpConnection {
 		stream: TcpStream,
 		dialed_peer: Option<PeerId>,
 		connection_id: ConnectionId,
-		keypair: Keypair,
+		authentic_keypair: Arc<AuthenticKeypair>,
 		role: Role,
 		address: AddressType,
 		yamux_config: crate::yamux::Config,
@@ -432,8 +461,13 @@ impl TcpConnection {
 		let stream = TokioAsyncWriteCompatExt::compat_write(stream);
 
 		// negotiate `noise`
-		let (stream, _) =
-			Self::negotiate_protocol(stream, &role, vec!["/noise"], substream_open_timeout).await?;
+		let (stream, _) = Self::negotiate_protocol(
+			stream,
+			&role,
+			vec!["/noise"],
+			opening_timeout(role, substream_open_timeout),
+		)
+		.await?;
 
 		tracing::trace!(
 			target: LOG_TARGET,
@@ -443,7 +477,7 @@ impl TcpConnection {
 		// perform noise handshake
 		let (stream, peer) = noise::handshake(
 			stream.inner(),
-			&keypair,
+			authentic_keypair,
 			role,
 			max_read_ahead_factor,
 			max_write_buffer_size,
@@ -614,12 +648,14 @@ impl TcpConnection {
 				let opening_permit = substream.permit;
 				let lifetime_permit = substream.keep_alive.then(|| opening_permit.clone());
 
-				let substream = substream::Substream::new_tcp(
+				let request_sent = substream.request_sent;
+				let mut substream = substream::Substream::new_tcp(
 					self.peer,
 					substream_id,
 					Substream::new(socket, bandwidth_sink, lifetime_permit),
 					self.protocol_set.protocol_codec(&protocol),
 				);
+				substream.request_sent = request_sent;
 
 				self.protocol_set
 					.report_substream_open(
@@ -655,6 +691,7 @@ impl TcpConnection {
 	) -> crate::Result<bool> {
 		match command {
 			Some(ProtocolCommand::OpenSubstream {
+				early_request,
 				protocol,
 				fallback_names,
 				substream_id,
@@ -662,6 +699,14 @@ impl TcpConnection {
 				permit,
 				keep_alive,
 			}) => {
+				let early = early_request.and_then(|frame| {
+					EarlyRequest::new(
+						frame,
+						self.protocol_set.protocol_codec(&protocol),
+						self.early_requests.entry(protocol.clone()).or_default().clone(),
+						self.bandwidth_sink.clone(),
+					)
+				});
 				let control = self.control.clone();
 				let open_timeout = self.substream_open_timeout;
 
@@ -684,6 +729,7 @@ impl TcpConnection {
 							protocol.clone(),
 							fallback_names,
 							open_timeout,
+							early,
 						),
 					)
 					.await
@@ -754,6 +800,7 @@ mod tests {
 	use crate::transport::tcp::TcpTransport;
 
 	use super::*;
+	use crate::crypto::dilithium::Keypair;
 	use hickory_resolver::TokioResolver;
 	use tokio::{io::AsyncWriteExt, net::TcpListener};
 
@@ -789,7 +836,7 @@ mod tests {
 
 		match TcpConnection::open_connection(
 			ConnectionId::from(0usize),
-			Keypair::generate(),
+			Arc::new(AuthenticKeypair::new(&Keypair::generate()).unwrap()),
 			stream,
 			AddressType::Socket(address),
 			None,
@@ -833,7 +880,7 @@ mod tests {
 		match TcpConnection::accept_connection(
 			stream,
 			ConnectionId::from(0usize),
-			Keypair::generate(),
+			Arc::new(AuthenticKeypair::new(&Keypair::generate()).unwrap()),
 			dialer_address,
 			Default::default(),
 			5,
@@ -889,7 +936,7 @@ mod tests {
 
 		match TcpConnection::open_connection(
 			ConnectionId::from(0usize),
-			Keypair::generate(),
+			Arc::new(AuthenticKeypair::new(&Keypair::generate()).unwrap()),
 			stream,
 			AddressType::Socket(address),
 			None,
@@ -935,7 +982,7 @@ mod tests {
 		match TcpConnection::accept_connection(
 			listener,
 			ConnectionId::from(0usize),
-			Keypair::generate(),
+			Arc::new(AuthenticKeypair::new(&Keypair::generate()).unwrap()),
 			dialer_address,
 			Default::default(),
 			5,
@@ -982,7 +1029,7 @@ mod tests {
 		match TcpConnection::accept_connection(
 			listener,
 			ConnectionId::from(0usize),
-			Keypair::generate(),
+			Arc::new(AuthenticKeypair::new(&Keypair::generate()).unwrap()),
 			dialer_address,
 			Default::default(),
 			5,
@@ -1036,7 +1083,7 @@ mod tests {
 
 		match TcpConnection::open_connection(
 			ConnectionId::from(0usize),
-			Keypair::generate(),
+			Arc::new(AuthenticKeypair::new(&Keypair::generate()).unwrap()),
 			stream,
 			AddressType::Socket(address),
 			None,
@@ -1087,7 +1134,7 @@ mod tests {
 
 		match TcpConnection::open_connection(
 			ConnectionId::from(0usize),
-			Keypair::generate(),
+			Arc::new(AuthenticKeypair::new(&Keypair::generate()).unwrap()),
 			stream,
 			AddressType::Socket(address),
 			None,
@@ -1129,7 +1176,7 @@ mod tests {
 		match TcpConnection::accept_connection(
 			listener,
 			ConnectionId::from(0usize),
-			Keypair::generate(),
+			Arc::new(AuthenticKeypair::new(&Keypair::generate()).unwrap()),
 			dialer_address,
 			Default::default(),
 			5,
@@ -1143,6 +1190,37 @@ mod tests {
 			Err(NegotiationError::Timeout) => {},
 			Err(error) => panic!("invalid error: {error:?}"),
 		}
+	}
+
+	/// A peer that connects and sends nothing is dropped at the opening timeout,
+	/// not at the end of the connection budget.
+	#[tokio::test(start_paused = true)]
+	async fn silent_inbound_peer_is_dropped_at_the_opening_timeout() {
+		let listener = TcpListener::bind("[::1]:0").await.unwrap();
+		let address = listener.local_addr().unwrap();
+
+		let (Ok(_silent_dialer), Ok((stream, dialer_address))) =
+			tokio::join!(TcpStream::connect(address), listener.accept(),)
+		else {
+			panic!("failed to establish connection");
+		};
+
+		let started = tokio::time::Instant::now();
+		let result = TcpConnection::accept_connection(
+			stream,
+			ConnectionId::from(0usize),
+			Arc::new(AuthenticKeypair::new(&Keypair::generate()).unwrap()),
+			dialer_address,
+			Default::default(),
+			5,
+			2,
+			Duration::from_secs(60),
+			Duration::from_secs(60),
+		)
+		.await;
+
+		assert!(matches!(result, Err(NegotiationError::Timeout)), "{result:?}");
+		assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
 	}
 
 	#[tokio::test]
@@ -1173,7 +1251,7 @@ mod tests {
 			// do a noise handshake
 			let (stream, _peer) = noise::handshake(
 				stream.inner(),
-				&keypair,
+				Arc::new(AuthenticKeypair::new(&keypair).unwrap()),
 				Role::Dialer,
 				5,
 				2,
@@ -1193,7 +1271,7 @@ mod tests {
 		match TcpConnection::accept_connection(
 			listener,
 			ConnectionId::from(0usize),
-			Keypair::generate(),
+			Arc::new(AuthenticKeypair::new(&Keypair::generate()).unwrap()),
 			dialer_address,
 			Default::default(),
 			5,
@@ -1232,7 +1310,7 @@ mod tests {
 			let keypair = Keypair::generate();
 			let (stream, _peer) = noise::handshake(
 				stream.inner(),
-				&keypair,
+				Arc::new(AuthenticKeypair::new(&keypair).unwrap()),
 				Role::Listener,
 				5,
 				2,
@@ -1265,7 +1343,7 @@ mod tests {
 
 		match TcpConnection::open_connection(
 			ConnectionId::from(0usize),
-			Keypair::generate(),
+			Arc::new(AuthenticKeypair::new(&Keypair::generate()).unwrap()),
 			stream,
 			AddressType::Socket(address),
 			None,
@@ -1312,7 +1390,7 @@ mod tests {
 			let keypair = Keypair::generate();
 			let (stream, _peer) = noise::handshake(
 				stream.inner(),
-				&keypair,
+				Arc::new(AuthenticKeypair::new(&keypair).unwrap()),
 				Role::Dialer,
 				5,
 				2,
@@ -1329,7 +1407,7 @@ mod tests {
 		match TcpConnection::accept_connection(
 			listener,
 			ConnectionId::from(0usize),
-			Keypair::generate(),
+			Arc::new(AuthenticKeypair::new(&Keypair::generate()).unwrap()),
 			dialer_address,
 			Default::default(),
 			5,
@@ -1366,7 +1444,7 @@ mod tests {
 			let keypair = Keypair::generate();
 			let (stream, _peer) = noise::handshake(
 				stream.inner(),
-				&keypair,
+				Arc::new(AuthenticKeypair::new(&keypair).unwrap()),
 				Role::Listener,
 				5,
 				2,
@@ -1398,7 +1476,7 @@ mod tests {
 
 		match TcpConnection::open_connection(
 			ConnectionId::from(0usize),
-			Keypair::generate(),
+			Arc::new(AuthenticKeypair::new(&Keypair::generate()).unwrap()),
 			stream,
 			AddressType::Socket(address),
 			None,
@@ -1416,3 +1494,7 @@ mod tests {
 		}
 	}
 }
+
+#[cfg(test)]
+#[path = "early_request_tests.rs"]
+mod early_request_tests;
