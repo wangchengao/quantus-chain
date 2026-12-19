@@ -879,7 +879,10 @@ where
 mod tests {
 	use super::*;
 	use codec::Encode;
-	use sp_consensus::BlockOrigin;
+	use futures::executor::block_on;
+	use parking_lot::Mutex;
+	use sp_blockchain::{BlockStatus, Info};
+	use sp_consensus::{BlockOrigin, Proposal};
 	use sp_runtime::{traits::BlakeTwo256, OpaqueExtrinsic};
 
 	type TestHeader = qp_header::Header<u32, BlakeTwo256>;
@@ -1055,6 +1058,7 @@ mod tests {
 	struct MockRuntimeApi {
 		/// `None` makes the call fail, as it does on a node that cannot run the runtime.
 		seal_valid: Option<bool>,
+		expected_local_pow: Option<([u8; 32], [u8; 64])>,
 	}
 
 	sp_api::mock_impl_runtime_apis! {
@@ -1068,8 +1072,9 @@ mod tests {
 			fn verify_nonce_on_import_block(&self, _block_hash: [u8; 32], _nonce: [u8; 64]) -> bool {
 				self.seal_valid == Some(true)
 			}
-			fn verify_nonce_local_mining(&self, _block_hash: [u8; 32], _nonce: [u8; 64]) -> bool {
-				self.seal_valid == Some(true)
+			fn verify_nonce_local_mining(&self, block_hash: [u8; 32], nonce: [u8; 64]) -> bool {
+				self.seal_valid == Some(true) &&
+					self.expected_local_pow.is_none_or(|pow| pow == (block_hash, nonce))
 			}
 			#[advanced]
 			fn verify_and_get_achieved_difficulty(
@@ -1103,8 +1108,10 @@ mod tests {
 			BlockOrigin::NetworkBroadcast,
 			sealed_header(canonical_digest()),
 		);
-		let verifier =
-			PowVerifier::new(Arc::new(MockRuntimeApi { seal_valid }), local_wasm_overrides);
+		let verifier = PowVerifier::new(
+			Arc::new(MockRuntimeApi { seal_valid, expected_local_pow: None }),
+			local_wasm_overrides,
+		);
 		futures::executor::block_on(verifier.verify(params))
 	}
 
@@ -1175,7 +1182,10 @@ mod tests {
 			BlockOrigin::NetworkBroadcast,
 			sealed_header(digest),
 		);
-		let verifier = PowVerifier::new(Arc::new(MockRuntimeApi { seal_valid: Some(true) }), false);
+		let verifier = PowVerifier::new(
+			Arc::new(MockRuntimeApi { seal_valid: Some(true), expected_local_pow: None }),
+			false,
+		);
 		let err = futures::executor::block_on(verifier.verify(params))
 			.err()
 			.expect("a wrong-length seal must be rejected");
@@ -1294,5 +1304,169 @@ mod tests {
 	#[test]
 	fn inherent_error_the_node_cannot_read_is_not_reported_as_an_invalid_block() {
 		assert!(!reported_as_invalid_block(Error::CheckInherentsUnknownError(*b"newinhr0")));
+	}
+
+	const TEST_NONCE: [u8; 64] = [7; 64];
+
+	struct MiningClient {
+		api: MockRuntimeApi,
+		best_hash: Mutex<H256>,
+	}
+
+	impl ProvideRuntimeApi<Block> for MiningClient {
+		type Api = MockRuntimeApi;
+
+		fn runtime_api(&self) -> sp_api::ApiRef<'_, Self::Api> {
+			self.api.runtime_api()
+		}
+	}
+
+	impl HeaderBackend<Block> for MiningClient {
+		fn info(&self) -> Info<Block> {
+			Info {
+				best_hash: *self.best_hash.lock(),
+				best_number: 1,
+				genesis_hash: H256::zero(),
+				finalized_hash: H256::zero(),
+				finalized_number: 0,
+				finalized_state: None,
+				number_leaves: 1,
+				block_gap: None,
+			}
+		}
+
+		fn header(&self, _: H256) -> sp_blockchain::Result<Option<TestHeader>> {
+			unreachable!()
+		}
+		fn status(&self, _: H256) -> sp_blockchain::Result<BlockStatus> {
+			unreachable!()
+		}
+		fn number(&self, _: H256) -> sp_blockchain::Result<Option<u32>> {
+			unreachable!()
+		}
+		fn hash(&self, _: u32) -> sp_blockchain::Result<Option<H256>> {
+			unreachable!()
+		}
+	}
+
+	type ImportedSeal = (H256, Vec<DigestItem>);
+
+	#[derive(Clone, Default)]
+	struct RecordingImport(Arc<Mutex<Vec<ImportedSeal>>>);
+
+	#[async_trait::async_trait]
+	impl BlockImport<Block> for RecordingImport {
+		type Error = ConsensusError;
+
+		async fn check_block(
+			&self,
+			_: BlockCheckParams<Block>,
+		) -> Result<ImportResult, Self::Error> {
+			unreachable!()
+		}
+
+		async fn import_block(
+			&self,
+			block: BlockImportParams<Block>,
+		) -> Result<ImportResult, Self::Error> {
+			self.0.lock().push((block.header.hash(), block.post_digests));
+			Ok(ImportResult::imported(true))
+		}
+	}
+
+	fn proposal_on(parent: H256, version: u8) -> BlockTemplate<Block, ()> {
+		let header = TestHeader::new(
+			2,
+			H256::zero(),
+			H256::repeat_byte(version),
+			parent,
+			Digest { logs: vec![DigestItem::PreRuntime(POW_ENGINE_ID, vec![1; 32])] },
+		);
+		BlockTemplate {
+			metadata: MiningMetadata {
+				best_hash: parent,
+				pre_hash: header.hash(),
+				rewards_preimage: [1; 32],
+				difficulty: U512::one(),
+			},
+			proposal: Proposal {
+				block: Block::new(header, Vec::new()),
+				proof: (),
+				storage_changes: Default::default(),
+			},
+		}
+	}
+
+	fn mining_worker(
+		parent: H256,
+	) -> (MiningHandle<Block, MiningClient, ()>, Arc<MiningClient>, RecordingImport) {
+		let proposal = proposal_on(parent, 1);
+		let client = Arc::new(MiningClient {
+			api: MockRuntimeApi {
+				seal_valid: Some(true),
+				expected_local_pow: Some((proposal.metadata.pre_hash.0, TEST_NONCE)),
+			},
+			best_hash: Mutex::new(parent),
+		});
+		let importer = RecordingImport::default();
+		let (rebuild, _) = futures::channel::mpsc::channel(1);
+		let worker = MiningHandle::new(
+			client.clone(),
+			Box::new(importer.clone()),
+			Arc::new(Mutex::new(None)),
+			rebuild,
+		);
+		worker.set_authoring_enabled(true);
+		worker.on_new_template(proposal);
+		(worker, client, importer)
+	}
+
+	#[test]
+	fn queued_valid_nonce_seals_original_proposal_across_same_parent_refresh() {
+		let parent = H256::repeat_byte(1);
+		let (worker, _, importer) = mining_worker(parent);
+		let job = worker.external_job().unwrap();
+		let pending = worker.submit_job(job.id, TEST_NONCE.to_vec());
+		worker.on_new_template(proposal_on(parent, 2));
+
+		assert!(block_on(pending));
+		assert_eq!(
+			importer.0.lock().as_slice(),
+			&[(job.metadata.pre_hash, vec![DigestItem::Seal(POW_ENGINE_ID, TEST_NONCE.to_vec())])],
+		);
+		assert!(worker.external_job().is_none());
+	}
+
+	#[test]
+	fn changed_parent_invalidates_queued_nonce_before_replacement_is_built() {
+		let (worker, client, importer) = mining_worker(H256::repeat_byte(1));
+		let old = worker.external_job().unwrap();
+		let pending = worker.submit_job(old.id, TEST_NONCE.to_vec());
+		let new_parent = H256::repeat_byte(2);
+		*client.best_hash.lock() = new_parent;
+
+		assert!(worker.external_job().is_none());
+		assert!(!block_on(pending));
+		worker.on_new_template(proposal_on(new_parent, 2));
+		assert!(!block_on(worker.submit_job(old.id, TEST_NONCE.to_vec())));
+		assert_eq!(worker.external_job().unwrap().metadata.best_hash, new_parent);
+		assert!(importer.0.lock().is_empty());
+	}
+
+	#[test]
+	fn invalid_queued_nonce_allows_same_parent_refresh_to_publish() {
+		let parent = H256::repeat_byte(1);
+		let (worker, _, importer) = mining_worker(parent);
+		let job = worker.external_job().unwrap();
+		let pending = worker.submit_job(job.id, vec![0; 64]);
+		let refresh = proposal_on(parent, 2);
+		let next_hash = refresh.metadata.pre_hash;
+		worker.on_new_template(refresh);
+
+		assert!(!block_on(pending));
+		let next = worker.external_job().unwrap();
+		assert_eq!(next.metadata.pre_hash, next_hash);
+		assert_eq!(next.retained, vec![(job.id, job.metadata.pre_hash)]);
+		assert!(importer.0.lock().is_empty());
 	}
 }

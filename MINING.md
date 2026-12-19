@@ -759,6 +759,11 @@ reconnect. Use the full mining hash to match work. IDs can be reused after
 restart. Legacy nodes omit both fields and only accept their current job.
 The extension does not change the v2 handshake or the 1024-byte frame limit.
 
+Before broadcasting a same-parent refresh, the node checks results already
+queued for issued jobs in arrival order. Later arrivals remain queued for
+the next round, so a steady stream of submissions cannot postpone the refresh.
+A parent change or authoring pause takes priority over queued results.
+
 The node pins up to nine complete proposals per live parent, including the
 current one. At capacity it skips further transaction refreshes until a new
 parent or a free slot. Already issued work has no time limit. A different

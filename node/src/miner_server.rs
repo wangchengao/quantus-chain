@@ -30,6 +30,7 @@
 use std::{
 	collections::{HashMap, VecDeque},
 	fs,
+	future::Future,
 	io::Write,
 	path::{Path, PathBuf},
 	sync::{
@@ -50,6 +51,7 @@ use tokio::{
 	sync::{mpsc, RwLock},
 	task::AbortHandle,
 };
+use tokio_util::sync::CancellationToken;
 
 /// Default filename for the miner auth token under the chain config directory.
 pub const DEFAULT_MINER_AUTH_TOKEN_FILENAME: &str = "miner-auth-token";
@@ -191,8 +193,53 @@ impl MinerServer {
 	}
 
 	/// Wait for a mining result. Cancelling this future does not consume a result.
-	pub async fn recv_result(&self) -> Option<MiningResult> {
+	async fn recv_result(&self) -> Option<MiningResult> {
 		self.result_rx.lock().await.recv().await
+	}
+
+	/// Take the current backlog without waiting for another miner to submit a result.
+	async fn take_queued_results(&self) -> Vec<MiningResult> {
+		let mut receiver = self.result_rx.lock().await;
+		let queued = receiver.len();
+		(0..queued).map_while(|_| receiver.try_recv().ok()).collect()
+	}
+
+	/// Process submitted seals until one succeeds or the job needs to be rebroadcast.
+	/// On a same-parent refresh, give only the results already in the queue priority.
+	/// Never hold the receiver lock while verifying a seal or importing a block.
+	pub async fn process_results_until_refresh<F: Future<Output = bool>>(
+		&self,
+		cancellation: &CancellationToken,
+		refresh: impl Future<Output = ()>,
+		same_parent: impl Fn() -> bool,
+		mut submit: impl FnMut(MiningResult) -> F,
+	) -> bool {
+		tokio::pin!(refresh);
+		loop {
+			let result = tokio::select! {
+				biased;
+				_ = cancellation.cancelled() => return false,
+				_ = &mut refresh => break,
+				result = self.recv_result() => result,
+			};
+			let Some(result) = result else { return false };
+			if submit(result).await {
+				return true;
+			}
+		}
+
+		if !same_parent() {
+			return false;
+		}
+		for result in self.take_queued_results().await {
+			if cancellation.is_cancelled() || !same_parent() {
+				break;
+			}
+			if submit(result).await {
+				return true;
+			}
+		}
+		false
 	}
 
 	/// Add a new miner connection.
@@ -1049,6 +1096,131 @@ mod tests {
 			next_miner_id: AtomicU64::new(1),
 			auth_token: "token".to_string(),
 			preauth_handshakes: Mutex::new(VecDeque::new()),
+		}
+	}
+
+	#[tokio::test]
+	async fn taking_queued_results_uses_only_the_current_backlog() {
+		use futures::FutureExt;
+		let server = test_server();
+		assert!(server.take_queued_results().now_or_never().unwrap().is_empty());
+
+		server.result_tx.try_send(dummy_result("first")).unwrap();
+		server.result_tx.try_send(dummy_result("second")).unwrap();
+		let results = server.take_queued_results().now_or_never().unwrap();
+		assert_eq!(
+			results.iter().map(|result| result.job_id.as_str()).collect::<Vec<_>>(),
+			["first", "second"]
+		);
+
+		server.result_tx.try_send(dummy_result("later")).unwrap();
+		assert_eq!(server.recv_result().now_or_never().flatten().unwrap().job_id, "later");
+	}
+
+	#[tokio::test]
+	async fn same_parent_refresh_tries_queued_seals_in_order_before_rebroadcast() {
+		let server = test_server();
+		server.result_tx.try_send(dummy_result("12")).unwrap();
+		server.result_tx.try_send(dummy_result("10")).unwrap();
+		let mut seen = Vec::new();
+		let accepted = server
+			.process_results_until_refresh(
+				&CancellationToken::new(),
+				std::future::ready(()),
+				|| true,
+				|result| {
+					seen.push(result.job_id.clone());
+					std::future::ready(result.job_id == "10")
+				},
+			)
+			.await;
+		assert!(accepted);
+		assert_eq!(seen, ["12", "10"]);
+	}
+
+	#[tokio::test]
+	async fn pending_receive_releases_the_queue_when_a_refresh_and_result_arrive_together() {
+		use futures::FutureExt;
+		let server = test_server();
+		let cancellation = CancellationToken::new();
+		let refresh = CancellationToken::new();
+		let wait = server.process_results_until_refresh(
+			&cancellation,
+			refresh.cancelled(),
+			|| true,
+			|result| std::future::ready(result.job_id == "10"),
+		);
+		tokio::pin!(wait);
+		assert!(wait.as_mut().now_or_never().is_none());
+		assert!(server.result_rx.try_lock().is_err());
+		server.result_tx.try_send(dummy_result("10")).unwrap();
+		refresh.cancel();
+		assert_eq!(wait.as_mut().now_or_never(), Some(true));
+	}
+
+	#[tokio::test]
+	async fn later_submissions_cannot_starve_a_refresh() {
+		let server = test_server();
+		server.result_tx.try_send(dummy_result("1")).unwrap();
+		let accepted = server
+			.process_results_until_refresh(
+				&CancellationToken::new(),
+				std::future::ready(()),
+				|| true,
+				|result| {
+					assert_eq!(result.job_id, "1");
+					assert!(server.result_rx.try_lock().is_ok());
+					server.result_tx.try_send(dummy_result("2")).unwrap();
+					std::future::ready(false)
+				},
+			)
+			.await;
+		assert!(!accepted);
+		assert_eq!(server.take_queued_results().await[0].job_id, "2");
+	}
+
+	#[tokio::test]
+	async fn parent_change_interrupts_the_rest_of_a_snapshot() {
+		let server = test_server();
+		server.result_tx.try_send(dummy_result("1")).unwrap();
+		server.result_tx.try_send(dummy_result("2")).unwrap();
+		let current = std::cell::Cell::new(true);
+		let accepted = server
+			.process_results_until_refresh(
+				&CancellationToken::new(),
+				std::future::ready(()),
+				|| current.get(),
+				|result| {
+					assert_eq!(result.job_id, "1");
+					current.set(false);
+					std::future::ready(false)
+				},
+			)
+			.await;
+		assert!(!accepted);
+		assert!(!current.get());
+	}
+
+	#[tokio::test]
+	async fn cancellation_and_new_parents_preempt_queued_results() {
+		for (cancelled, same_parent) in [(true, true), (false, false)] {
+			let server = test_server();
+			server.result_tx.try_send(dummy_result("1")).unwrap();
+			let token = CancellationToken::new();
+			if cancelled {
+				token.cancel();
+			}
+			assert!(
+				!server
+					.process_results_until_refresh(
+						&token,
+						std::future::ready(()),
+						|| same_parent,
+						|_| async { panic!("superseded work must not be submitted") },
+					)
+					.await
+			);
+			assert_eq!(server.take_queued_results().await.len(), 1);
 		}
 	}
 

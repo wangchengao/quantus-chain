@@ -135,7 +135,8 @@ enum ExternalMiningOutcome {
 /// If a seal fails validation, continues waiting for more seals.
 /// Only returns when a seal is successfully imported, or when interrupted.
 async fn handle_external_mining(
-	server: &Arc<MinerServer>,
+	server: &MinerServer,
+	client: &FullClient,
 	worker_handle: &MiningHandle<Block, FullClient, ()>,
 	cancellation_token: &CancellationToken,
 	mining_start_time: &mut std::time::Instant,
@@ -145,6 +146,14 @@ async fn handle_external_mining(
 	let Some(snapshot) = worker_handle.external_job() else {
 		return ExternalMiningOutcome::Interrupted;
 	};
+	let parent = snapshot.metadata.best_hash;
+	let same_parent =
+		|| worker_handle.best_hash() == Some(parent) && client.info().best_hash == parent;
+	// The issued snapshot remains valid across same-parent refreshes. The
+	// version captured above wakes the receiver even if a refresh raced issuance.
+	if cancellation_token.is_cancelled() || !same_parent() {
+		return ExternalMiningOutcome::Interrupted;
+	}
 	let job = mining_request(snapshot);
 	log::info!(
 		"⛏️ Broadcasting job {}: pre_hash={}, difficulty={}, retained={}",
@@ -155,30 +164,34 @@ async fn handle_external_mining(
 	);
 	server.broadcast_job(job).await;
 
-	loop {
-		// recv_result is cancellation safe. Once dequeued, hand the result
-		// to the worker even if a same-parent refresh just changed version.
-		let result = tokio::select! {
-			biased;
-			_ = cancellation_token.cancelled() => return ExternalMiningOutcome::Interrupted,
-			_ = worker_handle.wait_for_template_change(version) => return ExternalMiningOutcome::Interrupted,
-			result = server.recv_result() => result,
-		};
-		let Some(result) = result else {
-			return ExternalMiningOutcome::Interrupted;
-		};
-		let Some((id, seal)) = parse_mining_result(&result) else {
-			continue;
-		};
-		if worker_handle.submit_job(id, seal).await {
-			log::info!(
-				"🥇 Successfully mined and submitted a new block via external miner {} (job {}, mining time: {}s)",
-				result.miner_id.unwrap_or(0), id, mining_start_time.elapsed().as_secs(),
-			);
-			*mining_start_time = std::time::Instant::now();
-			return ExternalMiningOutcome::Success;
-		}
-		log::debug!(target: "miner", "Invalid or superseded result for job {}", id);
+	let started = *mining_start_time;
+	let imported = server
+		.process_results_until_refresh(
+			cancellation_token,
+			worker_handle.wait_for_template_change(version),
+			same_parent,
+			|result| async move {
+				let Some((id, seal)) = parse_mining_result(&result) else {
+					return false;
+				};
+				// A queued seal may belong to any retained job on this parent.
+				if !worker_handle.submit_job(id, seal).await {
+					log::debug!(target: "miner", "Invalid or superseded result for job {}", id);
+					return false;
+				}
+				log::info!(
+					"🥇 Successfully mined and submitted a new block via external miner {} (job {}, mining time: {}s)",
+					result.miner_id.unwrap_or(0), id, started.elapsed().as_secs(),
+				);
+				true
+			},
+		)
+		.await;
+	if imported {
+		*mining_start_time = std::time::Instant::now();
+		ExternalMiningOutcome::Success
+	} else {
+		ExternalMiningOutcome::Interrupted
 	}
 }
 
@@ -428,6 +441,7 @@ async fn mining_loop(
 			// External mining path
 			handle_external_mining(
 				server,
+				&client,
 				&worker_handle,
 				&cancellation_token,
 				&mut mining_start_time,
