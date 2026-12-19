@@ -117,6 +117,7 @@ impl ConnectionHandle {
 		substream_id: SubstreamId,
 		permit: Permit,
 		keep_alive: SubstreamKeepAlive,
+		early_request: Option<bytes::Bytes>,
 	) -> Result<(), SubstreamError> {
 		match &self.connection {
 			ConnectionType::Active(active) => active.clone(),
@@ -124,6 +125,7 @@ impl ConnectionHandle {
 				inactive.upgrade().ok_or(SubstreamError::ConnectionClosed)?,
 		}
 		.try_send(ProtocolCommand::OpenSubstream {
+			early_request,
 			protocol: protocol.clone(),
 			fallback_names,
 			substream_id,
@@ -213,6 +215,7 @@ mod tests {
 			SubstreamId::new(),
 			permit,
 			SubstreamKeepAlive::Yes,
+			None,
 		);
 
 		assert!(result.is_ok());
@@ -233,6 +236,7 @@ mod tests {
 			SubstreamId::new(),
 			permit,
 			SubstreamKeepAlive::Yes,
+			None,
 		);
 
 		assert!(result.is_err());
@@ -251,6 +255,7 @@ mod tests {
 			SubstreamId::new(),
 			permit,
 			SubstreamKeepAlive::Yes,
+			None,
 		);
 		assert!(result.is_ok());
 
@@ -261,6 +266,7 @@ mod tests {
 			SubstreamId::new(),
 			permit,
 			SubstreamKeepAlive::Yes,
+			None,
 		) {
 			Err(SubstreamError::ChannelClogged) => {},
 			error => panic!("invalid error: {error:?}"),

@@ -225,6 +225,9 @@ pub struct Substream {
 	/// Remote peer ID.
 	peer: PeerId,
 
+	/// The first request was sent and the protocol confirmed during TCP negotiation.
+	pub(crate) request_sent: bool,
+
 	// Inner substream.
 	substream: SubstreamType,
 
@@ -284,6 +287,7 @@ impl Substream {
 			codec,
 			max_read_size: None,
 			substream_id,
+			request_sent: false,
 			read_buffer: BytesMut::zeroed(1024),
 			offset: 0usize,
 			pending_frames: VecDeque::new(),
@@ -430,7 +434,7 @@ impl Substream {
 	}
 
 	/// Send unsigned varint payload to remote peer.
-	async fn send_unsigned_varint_payload<T: AsyncWrite + Unpin>(
+	pub(crate) async fn send_unsigned_varint_payload<T: AsyncWrite + Unpin>(
 		io: &mut T,
 		bytes: Bytes,
 		max_size: Option<usize>,

@@ -58,6 +58,7 @@ use std::{
 pub(crate) use substream::Substream;
 
 mod connection;
+mod early_request;
 mod substream;
 
 pub mod config;

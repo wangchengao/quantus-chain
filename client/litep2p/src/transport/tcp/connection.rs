@@ -18,6 +18,7 @@
 // FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 // DEALINGS IN THE SOFTWARE.
 
+use super::early_request::{Capability, EarlyRequest};
 use crate::{
 	config::Role,
 	crypto::noise::{self, AuthenticKeypair, NoiseSocket},
@@ -71,6 +72,9 @@ pub struct NegotiatedSubstream {
 
 	/// Protocol name.
 	protocol: ProtocolName,
+
+	/// True only after the peer confirmed the protocol carrying the first frame.
+	request_sent: bool,
 
 	/// Yamux substream.
 	io: crate::yamux::Stream,
@@ -178,6 +182,9 @@ pub struct TcpConnection {
 	// Bandwidth sink.
 	bandwidth_sink: BandwidthSink,
 
+	/// Negotiated capabilities are scoped to this TCP connection, not to a peer ID.
+	early_requests: HashMap<ProtocolName, Capability>,
+
 	/// Pending substreams.
 	pending_substreams:
 		FuturesUnordered<BoxFuture<'static, Result<NegotiatedSubstream, ConnectionError>>>,
@@ -211,6 +218,7 @@ impl TcpConnection {
 			endpoint,
 			bandwidth_sink,
 			next_substream_id,
+			early_requests: HashMap::new(),
 			pending_substreams: FuturesUnordered::new(),
 			substream_open_timeout,
 		}
@@ -271,9 +279,26 @@ impl TcpConnection {
 		protocol: ProtocolName,
 		fallback_names: Vec<ProtocolName>,
 		open_timeout: Duration,
+		early: Option<EarlyRequest>,
 	) -> Result<NegotiatedSubstream, SubstreamError> {
 		tracing::debug!(target: LOG_TARGET, ?protocol, ?substream_id, "open substream");
 
+		if let Some(request) = &early {
+			if let Some(io) = request.try_send(&mut control, &protocol, open_timeout).await {
+				return Ok(NegotiatedSubstream {
+					io,
+					request_sent: true,
+					substream_id,
+					direction: Direction::Outbound(substream_id),
+					protocol,
+					permit,
+					keep_alive,
+				});
+			}
+		}
+
+		// Cold connection, ineligible request, or unsuccessful early negotiation.
+		// Always use a fresh substream and the complete original protocol list.
 		let stream = match control.open_stream().await {
 			Ok(stream) => {
 				tracing::trace!(target: LOG_TARGET, ?substream_id, "substream opened");
@@ -296,11 +321,16 @@ impl TcpConnection {
 			.chain(fallback_names.iter().map(|protocol| &**protocol))
 			.collect();
 
-		let (io, protocol) =
+		let (io, selected) =
 			Self::negotiate_protocol(stream, &Role::Dialer, protocols, open_timeout).await?;
+		if let Some(request) = early {
+			request.capability.observe(selected == protocol);
+		}
+		let protocol = selected;
 
 		Ok(NegotiatedSubstream {
 			io: io.inner(),
+			request_sent: false,
 			substream_id,
 			direction: Direction::Outbound(substream_id),
 			protocol,
@@ -372,6 +402,7 @@ impl TcpConnection {
 
 		Ok(NegotiatedSubstream {
 			io: io.inner(),
+			request_sent: false,
 			substream_id,
 			direction: Direction::Inbound,
 			protocol,
@@ -617,12 +648,14 @@ impl TcpConnection {
 				let opening_permit = substream.permit;
 				let lifetime_permit = substream.keep_alive.then(|| opening_permit.clone());
 
-				let substream = substream::Substream::new_tcp(
+				let request_sent = substream.request_sent;
+				let mut substream = substream::Substream::new_tcp(
 					self.peer,
 					substream_id,
 					Substream::new(socket, bandwidth_sink, lifetime_permit),
 					self.protocol_set.protocol_codec(&protocol),
 				);
+				substream.request_sent = request_sent;
 
 				self.protocol_set
 					.report_substream_open(
@@ -658,6 +691,7 @@ impl TcpConnection {
 	) -> crate::Result<bool> {
 		match command {
 			Some(ProtocolCommand::OpenSubstream {
+				early_request,
 				protocol,
 				fallback_names,
 				substream_id,
@@ -665,6 +699,14 @@ impl TcpConnection {
 				permit,
 				keep_alive,
 			}) => {
+				let early = early_request.and_then(|frame| {
+					EarlyRequest::new(
+						frame,
+						self.protocol_set.protocol_codec(&protocol),
+						self.early_requests.entry(protocol.clone()).or_default().clone(),
+						self.bandwidth_sink.clone(),
+					)
+				});
 				let control = self.control.clone();
 				let open_timeout = self.substream_open_timeout;
 
@@ -687,6 +729,7 @@ impl TcpConnection {
 							protocol.clone(),
 							fallback_names,
 							open_timeout,
+							early,
 						),
 					)
 					.await
@@ -1451,3 +1494,7 @@ mod tests {
 		}
 	}
 }
+
+#[cfg(test)]
+#[path = "early_request_tests.rs"]
+mod early_request_tests;

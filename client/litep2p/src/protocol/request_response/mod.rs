@@ -97,6 +97,16 @@ enum InboundOutcome {
 	Expired,
 }
 
+/// Only small, read-only block requests with an unambiguous primary protocol are
+/// safe to pipeline. Never guess the framing for legacy or application fallbacks.
+fn early_block_request(protocol: &str, request: &[u8]) -> Option<bytes::Bytes> {
+	let genesis = protocol.strip_prefix('/')?.strip_suffix("/sync/2")?;
+	(genesis.len() == 64 &&
+		genesis.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) &&
+		(1..=256).contains(&request.len()))
+	.then(|| bytes::Bytes::copy_from_slice(request))
+}
+
 /// Request context.
 struct RequestContext {
 	/// Peer ID.
@@ -408,8 +418,13 @@ impl RequestResponseProtocol {
 		self.pending_outbound_cancels.insert(request_id, tx);
 
 		self.pending_inbound.push(Box::pin(async move {
-            match tokio::time::timeout(request_timeout, substream.send_framed(request.into())).await
-            {
+            let send = async {
+                if substream.request_sent {
+                    return Ok(());
+                }
+                substream.send_framed(request.into()).await
+            };
+            match tokio::time::timeout(request_timeout, send).await {
                 Err(_) => (
                     peer,
                     request_id,
@@ -897,9 +912,9 @@ impl RequestResponseProtocol {
 			}
 		};
 
-		// open substream and push it pending outbound substreams
-		// once the substream is opened, send the request.
-		match self.service.open_substream(peer) {
+		let early_request =
+			if fallback.is_none() { early_block_request(&self.protocol, &request) } else { None };
+		match self.service.open_substream_with_request(peer, early_request) {
 			Ok(substream_id) => {
 				let unique_request_id = context.active.insert(request_id);
 				debug_assert!(unique_request_id);

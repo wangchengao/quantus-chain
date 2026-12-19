@@ -171,6 +171,9 @@ impl From<InnerTransportEvent> for TransportEvent {
 pub enum ProtocolCommand {
 	/// Open substream.
 	OpenSubstream {
+		/// Optional idempotent first frame. Only TCP can send it during negotiation.
+		early_request: Option<bytes::Bytes>,
+
 		/// Protocol name.
 		protocol: ProtocolName,
 

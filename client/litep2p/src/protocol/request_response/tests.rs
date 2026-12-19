@@ -637,3 +637,17 @@ async fn peer_cannot_open_unbounded_inbound_requests() {
 		super::MAX_INBOUND_REQUESTS_PER_PEER
 	);
 }
+
+#[test]
+fn early_request_only_for_bounded_block_sync() {
+	let sync = format!("/{}/sync/2", "ab".repeat(32));
+	let candidate = super::early_block_request;
+	assert!(candidate(&sync, &[1; 46]).is_some());
+	assert!(candidate(&sync, &[1; 256]).is_some());
+	assert!(candidate(&sync, &[1; 257]).is_none());
+	assert!(candidate(&sync, &[]).is_none());
+	assert!(candidate("/quantus/sync/2", &[1]).is_none());
+	assert!(candidate(&sync.replace("ab", "xx"), &[1]).is_none());
+	assert!(candidate(&sync.replace("sync/2", "state/2"), &[1]).is_none());
+	assert!(candidate(&sync.replace("sync/2", "sync/2/legacy"), &[1]).is_none());
+}

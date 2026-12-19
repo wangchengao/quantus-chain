@@ -571,6 +571,7 @@ impl WebSocketConnection {
 				}
 				protocol = self.protocol_set.next() => match protocol {
 					Some(ProtocolCommand::OpenSubstream {
+						early_request: _,
 						protocol,
 						fallback_names,
 						substream_id,
